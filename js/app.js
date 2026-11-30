@@ -1,0 +1,1745 @@
+import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
+import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
+import { readFile, makeSamples } from './media.js';
+import {
+  geometry, radiusFor, textLines, textColorFor, isLight, grain, GRAIN_PX, cssBackground, mediaBox,
+  renderPNG, renderVideo, shareOrDownload, wantsShareSheet, videoMime,
+} from './draw.js';
+
+const $ = (sel) => document.querySelector(sel);
+const MAX_MEDIA = 8;
+const uid = () => Math.random().toString(36).slice(2, 10);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const phone = matchMedia('(max-width: 860px)');
+
+const TILE_COLORS = ['#E8ECF4', '#0B1019', '#FF6B8B', '#F2C230', '#7FA7C9', '#9CB59A', '#C9B8D9', '#F5F3EF'];
+const BG_SOLIDS = ['#1E2638', '#0B1019', '#F5F3EF', '#FFFFFF', '#FF6B8B', '#7FA7C9', '#9CB59A', '#F2C230'];
+const BG_GRADIENTS = [
+  ['#1E2638', '#FF6B8B'],
+  ['#7FA7C9', '#C9B8D9'],
+  ['#F2C230', '#FF6B8B'],
+  ['#9CB59A', '#7FA7C9'],
+  ['#0B1019', '#2E3950'],
+  ['#F5F3EF', '#E7C9A9'],
+];
+
+let D; // the design: everything undo and redo cover
+let media = []; // your work: [{ id, type, name, w, h, dur }]
+const urls = new Map();
+const imageCache = new Map();
+const tileEls = new Map();
+let selected = null;
+let undoStack = [];
+let redoStack = [];
+let gestureOpen = false;
+let live = { place: {}, rows: 1, usedRows: 1, geo: null, scale: 1 };
+let drag = null;
+let resize = null;
+let quality = localStorage.getItem('bento:quality') === 'hd' ? 'hd' : '4k'; // export size
+const exportScale = () => (quality === '4k' ? 2 : 1);
+let pan = null; // dragging a picture inside its tile
+let divider = null; // sliding the line between tiles
+let adjust = null; // the tile whose picture is being moved
+let firstPaint = true;
+let pickTarget = null;
+
+// --- Tiles ---------------------------------------------------------------------
+
+const newMediaTile = () => ({ id: uid(), kind: 'media', w: 1, h: 1, media: null, zoom: 1, empty: '#2A344A' });
+const newTextTile = (text = 'Your title') => ({ id: uid(), kind: 'text', w: 2, h: 1, text, color: '#E8ECF4' });
+const newNumberTile = () => ({ id: uid(), kind: 'number', w: 1, h: 1, num: '12', label: 'screens', color: '#FF6B8B' });
+
+const mediaById = (id) => media.find((m) => m.id === id);
+const urlFor = (t) => (t && t.kind === 'media' && t.media ? urls.get(t.media) : null);
+
+function infoFor(t) {
+  if (t.kind === 'media') {
+    const m = urlFor(t) && mediaById(t.media);
+    if (m && m.w && m.h) return { role: 'media', aspect: m.w / m.h, aspectW: 1, area: m.w * m.h };
+    return { role: 'empty', aspect: 1, aspectW: 0.25 };
+  }
+  if (t.kind === 'number') return { role: 'number', aspect: 1, aspectW: 0.8 };
+  return { role: 'title', aspect: 1.7, aspectW: 0.6 };
+}
+
+function kindName(t) {
+  if (t.kind === 'text') return 'Text';
+  if (t.kind === 'number') return 'Number';
+  const m = urlFor(t) && mediaById(t.media);
+  return m ? (m.type === 'video' ? 'Video' : 'Photo') : 'Empty';
+}
+
+function defaultDesign() {
+  const d = {
+    v: 1, size: '4:5', cols: 4, rows: 5, gap: 16, radius: 28,
+    bg: { type: 'color', c1: '#1E2638', c2: '#FF6B8B', angle: 135, grain: 18 },
+    tiles: {}, order: [], preset: 'fit', auto: true, seed: 1,
+  };
+  for (const t of [newTextTile(), newNumberTile(), newMediaTile(), newMediaTile(), newMediaTile(), newMediaTile()]) {
+    d.tiles[t.id] = t;
+    d.order.push(t.id);
+  }
+  relayout(d, 'fit', 1);
+  return d;
+}
+
+// Layouts are worked out on a coarse grid, then every cell is split FINE
+// times each way. The picture looks the same, but tiles can then be resized
+// in small steps and the lines between them slid almost anywhere.
+const FINE = 6;
+const MAX_H = MAX_ROWS * FINE;
+const MIN_SPAN = 2; // the smallest a tile can get, in fine steps
+
+function relayout(d, preset = d.preset, seed = d.seed) {
+  const res = autoLayout(d.size, d.tiles, d.order, infoFor, preset, seed);
+  d.cols = res.cols * FINE;
+  d.rows = res.rows * FINE;
+  d.order = res.order;
+  for (const id in res.spans) Object.assign(d.tiles[id], { w: res.spans[id].w * FINE, h: res.spans[id].h * FINE });
+  d.fine = FINE;
+  d.pos = null;
+  d.preset = preset;
+  d.seed = seed;
+  d.auto = true;
+  d.pin = null;
+}
+
+// Two ways a layout is held. After a line between tiles has been slid, each
+// tile's exact place is kept in D.pos. Otherwise tiles flow into the grid in
+// order (like a Figma grid), which is what moving and resizing a tile use.
+function syncFromPos() {
+  const P = D.pos;
+  for (const id of D.order) if (P[id]) Object.assign(D.tiles[id], { w: P[id].w, h: P[id].h });
+  const key = (id) => (P[id] ? P[id].y * 10000 + P[id].x : 1e9);
+  D.order = D.order.slice().sort((a, b) => key(a) - key(b));
+}
+
+function compute() {
+  let place;
+  let usedRows = 0;
+  if (D.pos && !D.order.every((id) => D.pos[id])) {
+    syncFromPos();
+    D.pos = null;
+  }
+  if (D.pos) {
+    place = {};
+    for (const id of D.order) {
+      place[id] = { ...D.pos[id] };
+      usedRows = Math.max(usedRows, place[id].y + place[id].h);
+    }
+  } else ({ place, usedRows } = flow(D.order, D.tiles, D.cols));
+  live.usedRows = usedRows;
+  live.rows = Math.max(D.rows, usedRows, 1);
+  const { w: W, h: H } = SIZES[D.size];
+  const cw = (W - 2 * D.gap - (D.cols - 1) * D.gap) / D.cols;
+  const rh = (H - 2 * D.gap - (live.rows - 1) * D.gap) / live.rows;
+  live.place = fillGaps(place, D.cols, live.rows, (id) => infoFor(D.tiles[id]).aspect, cw / rh, D.pin);
+  live.geo = geometry(D, live.place, live.rows);
+}
+
+// The size a tile shows at, which can be larger than its setting after it
+// grows into a gap.
+const shown = (id) => live.place[id] || D.tiles[id];
+
+// Keep exactly what is on screen: sizes, order and each tile's place.
+function bake() {
+  const P = live.place;
+  for (const id of D.order) if (P[id]) Object.assign(D.tiles[id], { w: P[id].w, h: P[id].h });
+  const key = (id) => (P[id] ? P[id].y * 10000 + P[id].x : 1e9);
+  D.order = D.order.slice().sort((a, b) => key(a) - key(b));
+  D.pos = {};
+  for (const id of D.order) if (P[id]) D.pos[id] = { x: P[id].x, y: P[id].y, w: P[id].w, h: P[id].h };
+  D.rows = live.rows;
+  D.pin = null;
+}
+
+// Before moving or resizing a tile: start from what is on screen, then let
+// the tiles flow again so the others can make room.
+function unpin() {
+  bake();
+  D.pos = null;
+}
+
+// A tile's real size in the 1x post, in pixels, for labels.
+function pxOf(s) {
+  const g = live.geo;
+  return { w: Math.round(s.w * g.cw + (s.w - 1) * g.gap), h: Math.round(s.h * g.rh + (s.h - 1) * g.gap) };
+}
+
+// --- History and saving ----------------------------------------------------------
+
+const snapshot = () => JSON.stringify(D);
+function pushHistory() {
+  undoStack.push(snapshot());
+  if (undoStack.length > 80) undoStack.shift();
+  redoStack = [];
+}
+function beginGesture() {
+  if (!gestureOpen) {
+    pushHistory();
+    gestureOpen = true;
+  }
+}
+const endGesture = () => (gestureOpen = false);
+
+function undo() {
+  if (!undoStack.length) return;
+  redoStack.push(snapshot());
+  D = JSON.parse(undoStack.pop());
+  restored();
+}
+function redo() {
+  if (!redoStack.length) return;
+  undoStack.push(snapshot());
+  D = JSON.parse(redoStack.pop());
+  restored();
+}
+function restored() {
+  if (selected && !D.tiles[selected]) selected = null;
+  persist();
+  render();
+}
+
+let saveTimer = null;
+let warnedFull = false;
+function persist() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    if (!saveState({ design: D, media }) && !warnedFull) {
+      warnedFull = true;
+      toast('This browser is out of space, so changes are not being saved.');
+    }
+  }, 200);
+}
+
+function change(fn, { history = true, panels = true } = {}) {
+  if (history) pushHistory();
+  fn(D);
+  persist();
+  render({ panels });
+}
+
+// --- Rendering -------------------------------------------------------------------
+
+function icons() {
+  if (window.lucide) window.lucide.createIcons({ attrs: { 'aria-hidden': 'true' } });
+}
+
+function render({ panels = true } = {}) {
+  compute();
+  renderTop();
+  renderFrame();
+  renderToolbar();
+  if (panels) {
+    renderWork();
+    renderTilePanel();
+    renderGridPanel();
+    renderBgPanel();
+    scheduleLayouts();
+  }
+  icons();
+}
+
+function hasVideoTile() {
+  return D.order.some((id) => {
+    const t = D.tiles[id];
+    const m = urlFor(t) && mediaById(t.media);
+    return m && m.type === 'video';
+  });
+}
+
+function renderTop() {
+  const seg = $('#sizeSeg');
+  if (!seg.children.length) {
+    for (const k of Object.keys(SIZES)) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = k;
+      b.dataset.size = k;
+      b.setAttribute('role', 'radio');
+      b.title = SIZES[k].name;
+      seg.append(b);
+    }
+  }
+  for (const b of seg.children) b.setAttribute('aria-checked', String(b.dataset.size === D.size));
+  const s = SIZES[D.size];
+  const k = exportScale();
+  $('#sizePx').textContent = `${s.w * k} × ${s.h * k} px`;
+  $('#pngSize').textContent = `PNG, ${s.w * k} × ${s.h * k}`;
+  for (const b of document.querySelectorAll('#qualitySeg button')) b.setAttribute('aria-checked', String(b.dataset.quality === quality));
+  const vid = hasVideoTile();
+  const mime = videoMime(k > 1);
+  const fmt = mime && mime.startsWith('video/mp4') ? 'MP4' : 'WebM';
+  $('#videoSize').textContent = vid ? `${fmt}, ${s.w * k} × ${s.h * k}` : 'Add a video to a tile first';
+  $('#exportVideo').setAttribute('aria-disabled', String(!vid));
+}
+
+function renderFrame() {
+  const stage = $('#stage');
+  const frame = $('#frame');
+  const { W, H } = live.geo;
+  const pad = phone.matches ? 30 : 40;
+  const sw = Math.max(40, stage.clientWidth - pad * 2);
+  const sh = Math.max(40, stage.clientHeight - pad * 2);
+  const scale = Math.min(sw / W, sh / H);
+  live.scale = scale;
+  frame.style.width = `${W * scale}px`;
+  frame.style.height = `${H * scale}px`;
+
+  let bg = frame.querySelector('.frame-bg');
+  if (!bg) {
+    bg = document.createElement('div');
+    bg.className = 'frame-bg';
+    bg.innerHTML = '<div class="frame-grain"></div>';
+    frame.prepend(bg);
+  }
+  bg.style.background = cssBackground(D.bg);
+  const gEl = bg.firstChild;
+  gEl.style.cssText = `position:absolute;inset:0;background-image:url(${grain().url});background-size:${256 * GRAIN_PX * scale}px;opacity:${D.bg.type === 'grain' ? D.bg.grain / 100 : 0}`;
+
+  const seen = new Set();
+  D.order.forEach((id, i) => {
+    const t = D.tiles[id];
+    const r = live.geo.rects[id];
+    if (!t || !r) return;
+    seen.add(id);
+    let rec = tileEls.get(id);
+    let fresh = false;
+    if (!rec) {
+      rec = makeTileEl(id, i);
+      tileEls.set(id, rec);
+      frame.append(rec.el);
+      fresh = true;
+    }
+    const el = rec.el;
+    if (fresh) el.style.transition = 'none';
+    const rad = radiusFor(D, r) * scale;
+    const dragging = (drag && drag.moving && drag.id === id);
+    if (!dragging) {
+      el.style.left = `${r.x * scale}px`;
+      el.style.top = `${r.y * scale}px`;
+    }
+    el.style.width = `${r.w * scale}px`;
+    el.style.height = `${r.h * scale}px`;
+    el.style.borderRadius = `${rad}px`;
+    rec.inner.style.borderRadius = `${rad}px`;
+    fillTile(rec, t, r, scale);
+    decorate(rec, id, i, t);
+    if (fresh) {
+      void el.offsetWidth;
+      el.style.transition = '';
+    }
+  });
+  for (const [id, rec] of tileEls) {
+    if (!seen.has(id)) {
+      rec.el.remove();
+      tileEls.delete(id);
+    }
+  }
+}
+
+function makeTileEl(id, i) {
+  const el = document.createElement('div');
+  el.className = 'tile';
+  el.dataset.id = id;
+  el.tabIndex = 0;
+  el.setAttribute('role', 'button');
+  const inner = document.createElement('div');
+  inner.className = 'tile-in';
+  el.append(inner);
+  if (firstPaint && !reduceMotion.matches) {
+    el.classList.add('settle');
+    el.style.setProperty('--d', `${120 + i * 70}ms`);
+  }
+  return { el, inner, sig: '', deco: null };
+}
+
+function fillTile(rec, t, r, scale) {
+  const url = urlFor(t);
+  const m = url && mediaById(t.media);
+  const sig = t.kind === 'media' ? `m|${m ? m.id : ''}` : `t|${t.kind}`;
+  const { inner } = rec;
+  if (rec.sig !== sig) {
+    rec.sig = sig;
+    inner.innerHTML = '';
+    if (t.kind === 'media') {
+      if (m && m.type === 'video') {
+        const v = document.createElement('video');
+        v.src = url;
+        v.muted = true;
+        v.loop = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        v.setAttribute('playsinline', '');
+        v.setAttribute('muted', '');
+        v.dataset.media = m.id;
+        inner.append(v);
+        v.play().catch(() => {});
+        const mark = document.createElement('span');
+        mark.className = 'video-mark';
+        mark.innerHTML = '<i data-lucide="play"></i>Video';
+        inner.append(mark);
+      } else if (m) {
+        const img = document.createElement('img');
+        img.src = url;
+        img.alt = '';
+        img.draggable = false;
+        inner.append(img);
+      } else {
+        inner.innerHTML = '<div class="empty"><button type="button" class="add" aria-label="Add a picture or video to this tile"><i data-lucide="image-plus"></i></button></div>';
+      }
+    } else {
+      inner.innerHTML = '<div class="text-box"></div>';
+    }
+  }
+  if (t.kind === 'media') {
+    inner.style.background = t.empty || '#2A344A';
+    const media = inner.querySelector('img, video');
+    const b = media && m && mediaBox(m.w, m.h, r.w * scale, r.h * scale, t);
+    if (b) {
+      media.style.left = `${b.x}px`;
+      media.style.top = `${b.y}px`;
+      media.style.width = `${b.w}px`;
+      media.style.height = `${b.h}px`;
+    }
+    const add = inner.querySelector('.add');
+    if (add) add.classList.toggle('on-light', isLight(t.empty || '#2A344A'));
+  } else {
+    inner.style.background = t.color;
+    const box = inner.querySelector('.text-box');
+    const ink = textColorFor(t.color);
+    box.innerHTML = textLines(t, r.w, r.h)
+      .map(
+        (l) =>
+          `<div class="text" style="left:${l.x * scale}px;top:${l.y * scale}px;font-weight:${l.weight};font-size:${l.size * scale}px;line-height:${l.lh};color:${ink};opacity:${l.soft ? 0.78 : 1}">${esc(l.text) || '&nbsp;'}</div>`
+      )
+      .join('');
+  }
+}
+
+function decorate(rec, id, i, t) {
+  const sel = selected === id;
+  rec.el.classList.toggle('is-selected', sel);
+  const s = shown(id);
+  rec.el.setAttribute('aria-label', `Tile ${i + 1}, ${kindName(t).toLowerCase()}, ${pxOf(s).w} by ${pxOf(s).h} pixels`);
+  rec.el.setAttribute('aria-pressed', String(sel));
+  if (sel && !rec.deco) {
+    const deco = document.createElement('div');
+    deco.style.display = 'contents';
+    deco.innerHTML =
+      '<span class="tag"></span><span class="handle handle-e" data-dir="e"></span><span class="handle handle-s" data-dir="s"></span><span class="handle handle-se" data-dir="se"></span>';
+    rec.el.append(deco);
+    rec.deco = deco;
+  } else if (!sel && rec.deco) {
+    rec.deco.remove();
+    rec.deco = null;
+  }
+  const adjusting = sel && adjust === id;
+  rec.el.classList.toggle('is-adjusting', adjusting);
+  if (sel) rec.deco.querySelector('.tag').textContent = adjusting ? 'Drag to move the picture' : `Tile ${i + 1} · ${kindName(t)} · ${pxOf(s).w} × ${pxOf(s).h}`;
+}
+
+function renderToolbar() {
+  const tiles = D.order.map((id) => D.tiles[id]).filter(Boolean);
+  const mediaTiles = tiles.filter((t) => t.kind === 'media');
+  const filled = mediaTiles.filter((t) => urlFor(t)).length;
+  $('#status').innerHTML = `<span class="st-tiles">${tiles.length} tiles · </span>${filled} of ${mediaTiles.length} filled`;
+  $('#undoBtn').disabled = !undoStack.length;
+  $('#redoBtn').disabled = !redoStack.length;
+}
+
+// --- Panels ----------------------------------------------------------------------
+
+function fmtDur(s) {
+  if (!s || !isFinite(s)) return '';
+  const r = Math.round(s);
+  return r < 60 ? `${r}s` : `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`;
+}
+
+function thumbInner(m) {
+  const url = urls.get(m.id);
+  return m.type === 'video'
+    ? `<video src="${url}#t=0.1" muted playsinline preload="metadata"></video><span class="badge"><i data-lucide="play"></i>${fmtDur(m.dur)}</span>`
+    : `<img src="${url}" alt="" draggable="false" />`;
+}
+
+let workKey = '';
+function renderWork() {
+  const used = new Set(D.order.map((id) => D.tiles[id]).filter((t) => t && t.kind === 'media' && t.media).map((t) => t.media));
+  const key = media.map((m) => m.id + (used.has(m.id) ? '1' : '0')).join(',');
+  $('#workCount').textContent = media.length ? `${media.length} of ${MAX_MEDIA}` : '';
+  $('#workHint').hidden = media.length > 0;
+  $('#sampleBtn').hidden = media.length >= MAX_MEDIA;
+  if (key === workKey) return;
+  workKey = key;
+  $('#workGrid').innerHTML = media
+    .map(
+      (m) =>
+        `<div class="thumb${used.has(m.id) ? ' is-used' : ''}" draggable="true" data-media="${m.id}" tabindex="0" role="button" aria-label="Put ${esc(m.name)} in a tile">${thumbInner(m)}<button type="button" class="remove" data-remove-media="${m.id}" aria-label="Remove ${esc(m.name)}"><i data-lucide="x"></i></button></div>`
+    )
+    .join('');
+}
+
+function swatchesHTML(list, current, attr) {
+  return `<div class="swatches">${list
+    .map((c) => `<button type="button" class="swatch" style="background:${c}" ${attr}="${c}" aria-label="Colour ${c}" aria-pressed="${c.toLowerCase() === (current || '').toLowerCase()}"></button>`)
+    .join('')}</div>`;
+}
+
+function colorFieldHTML(id, value, label) {
+  return `<label class="color-field"><input type="color" id="${id}" value="${value}" aria-label="${label}" /><span>${value}</span></label>`;
+}
+
+function stepperHTML(key, value, minus, plus) {
+  return `<div class="stepper" data-span="${key}"><button type="button" data-step="-1" aria-label="${minus}">−</button><output>${value}</output><button type="button" data-step="1" aria-label="${plus}">+</button></div>`;
+}
+
+function renderTilePanel() {
+  const sec = $('#secTile');
+  const t = selected && D.tiles[selected];
+  if (!t) {
+    sec.innerHTML = `<div class="section-head"><h2>Tile</h2></div><p class="empty-note">Select a tile to change it. Drag a tile to move it, and pull its pink handles to make it bigger or smaller.</p>
+      <div class="field-label">Add a tile</div>
+      <div class="add-row">
+        <button type="button" class="btn btn-soft" data-new="media"><i data-lucide="image"></i>Picture</button>
+        <button type="button" class="btn btn-soft" data-new="text"><i data-lucide="type"></i>Text</button>
+        <button type="button" class="btn btn-soft" data-new="number"><i data-lucide="hash"></i>Number</button>
+      </div>`;
+    return;
+  }
+  const i = D.order.indexOf(selected);
+  let html = `<div class="section-head"><h2>Tile ${i + 1}</h2><span class="count">${kindName(t)}</span></div>
+    <div class="seg" role="radiogroup" aria-label="Tile type">${[
+      ['media', 'Picture'],
+      ['text', 'Text'],
+      ['number', 'Number'],
+    ]
+      .map(([k, l]) => `<button type="button" role="radio" data-kind="${k}" aria-checked="${t.kind === k}">${l}</button>`)
+      .join('')}</div>`;
+  if (t.kind === 'media') {
+    html += '<div class="field-label">Picture or video</div>';
+    html += media.length
+      ? `<div class="media-pick">${media
+          .map((m) => `<button type="button" class="thumb" data-pick="${m.id}" aria-pressed="${t.media === m.id}" aria-label="Use ${esc(m.name)}">${thumbInner(m)}</button>`)
+          .join('')}${media.length < MAX_MEDIA ? '<button type="button" class="thumb add-thumb" data-add aria-label="Add a picture or video"><i data-lucide="plus"></i></button>' : ''}</div>`
+      : '<button type="button" class="btn btn-soft btn-block" data-add><i data-lucide="image-plus"></i>Add a picture or video</button>';
+    if (urlFor(t)) {
+      const z = Math.round((t.zoom || 1) * 100);
+      const fit = t.fit === 'fit' ? 'fit' : 'fill';
+      const moving = adjust === selected;
+      html += `<div class="field-label">How it sits in the tile</div>
+        <div class="seg" role="radiogroup" aria-label="How the picture sits in the tile">${[
+          ['fill', 'Fill'],
+          ['fit', 'Fit'],
+        ]
+          .map(([k, l]) => `<button type="button" role="radio" data-fit="${k}" aria-checked="${fit === k}">${l}</button>`)
+          .join('')}</div>
+        <label class="slider"><span>Zoom</span><input type="range" min="100" max="300" step="1" value="${z}" id="zoomIn" /><output id="zoomOut">${z}%</output></label>
+        <div class="row-actions">
+          <button type="button" class="btn ${moving ? 'btn-accent' : 'btn-soft'}" data-adjust aria-pressed="${moving}"><i data-lucide="${moving ? 'check' : 'move'}"></i>${moving ? 'Done' : 'Move picture'}</button>
+          <button type="button" class="btn btn-ghost" data-recenter><i data-lucide="rotate-ccw"></i>Reset</button>
+        </div>
+        ${moving ? '<p class="hint">Drag inside the tile to choose what shows. Arrow keys nudge it.</p>' : ''}`;
+    }
+    html += `<div class="field-row"><span>Tile colour</span>${colorFieldHTML('emptyIn', t.empty, 'Tile colour')}</div>`;
+  } else {
+    if (t.kind === 'text') {
+      html += `<label class="field-label" for="tileText">Text</label><textarea id="tileText" class="text-in" rows="3" maxlength="140">${esc(t.text)}</textarea>`;
+    } else {
+      html += `<label class="field-label" for="tileNum">Number</label><input id="tileNum" class="text-in" value="${esc(t.num)}" maxlength="10" />
+        <label class="field-label" for="tileLabel">Label</label><input id="tileLabel" class="text-in" value="${esc(t.label)}" maxlength="40" />`;
+    }
+    html += `<div class="field-label">Tile colour</div>${swatchesHTML(TILE_COLORS, t.color, 'data-tile-color')}
+      <div class="field-row"><span>Custom</span>${colorFieldHTML('tileColorIn', t.color, 'Custom tile colour')}</div>`;
+  }
+  const s = shown(selected);
+  const px = pxOf(s);
+  html += `<div class="field-row"><span>Width</span>${stepperHTML('w', px.w, 'Narrower', 'Wider')}</div>
+    <div class="field-row"><span>Height</span>${stepperHTML('h', px.h, 'Shorter', 'Taller')}</div>
+    <div class="row-actions"><button type="button" class="btn btn-danger" data-remove-tile><i data-lucide="trash-2"></i>Remove tile</button></div>`;
+  sec.innerHTML = html;
+  sec.querySelectorAll('.stepper').forEach((s) => {
+    const key = s.dataset.span;
+    const now = shown(selected);
+    s.querySelector('[data-step="-1"]').disabled = now[key] <= MIN_SPAN;
+    s.querySelector('[data-step="1"]').disabled = key === 'w' ? now.w >= D.cols : now.h >= MAX_H;
+  });
+  sec.querySelectorAll('input[type=range]').forEach(fillRange);
+}
+
+function fillRange(input) {
+  const pct = ((input.value - input.min) / (input.max - input.min)) * 100;
+  input.style.setProperty('--fill', `${pct}%`);
+}
+
+function renderGridPanel() {
+  const gap = $('#gapIn');
+  const rad = $('#radiusIn');
+  if (document.activeElement !== gap) gap.value = D.gap;
+  if (document.activeElement !== rad) rad.value = D.radius;
+  $('#gapOut').textContent = D.gap;
+  $('#radiusOut').textContent = D.radius;
+  fillRange(gap);
+  fillRange(rad);
+}
+
+function renderBgPanel() {
+  const seg = $('#bgSeg');
+  if (!seg.children.length) {
+    seg.innerHTML = [
+      ['color', 'Colour'],
+      ['gradient', 'Gradient'],
+      ['grain', 'Grain'],
+    ]
+      .map(([k, l]) => `<button type="button" role="radio" data-bg="${k}">${l}</button>`)
+      .join('');
+  }
+  for (const b of seg.children) b.setAttribute('aria-checked', String(b.dataset.bg === D.bg.type));
+  const sw = $('#bgSwatches');
+  if (D.bg.type === 'gradient') {
+    sw.innerHTML = BG_GRADIENTS.map(
+      ([a, b]) =>
+        `<button type="button" class="swatch" style="background:linear-gradient(135deg,${a},${b})" data-grad="${a},${b}" aria-label="Gradient ${a} to ${b}" aria-pressed="${a === D.bg.c1 && b === D.bg.c2}"></button>`
+    ).join('');
+  } else {
+    sw.innerHTML = BG_SOLIDS.map(
+      (c) => `<button type="button" class="swatch" style="background:${c}" data-solid="${c}" aria-label="Colour ${c}" aria-pressed="${c === D.bg.c1}"></button>`
+    ).join('');
+  }
+  const cols = $('#bgColors');
+  cols.innerHTML =
+    D.bg.type === 'gradient'
+      ? `${colorFieldHTML('bgC1', D.bg.c1, 'First colour')}${colorFieldHTML('bgC2', D.bg.c2, 'Second colour')}`
+      : colorFieldHTML('bgC1', D.bg.c1, 'Background colour');
+  $('#grainRow').hidden = D.bg.type !== 'grain';
+  const gi = $('#grainIn');
+  if (document.activeElement !== gi) gi.value = D.bg.grain;
+  $('#grainOut').textContent = D.bg.grain;
+  fillRange(gi);
+}
+
+let layoutsTimer = null;
+let layoutsKey = '';
+function scheduleLayouts() {
+  clearTimeout(layoutsTimer);
+  layoutsTimer = setTimeout(renderLayouts, 80);
+}
+function renderLayouts() {
+  const key = `${D.size}|${D.preset}|${D.auto}|${D.order
+    .map((id) => {
+      const inf = infoFor(D.tiles[id]);
+      return inf.role + inf.aspect.toFixed(2);
+    })
+    .join(',')}`;
+  if (key === layoutsKey) return;
+  layoutsKey = key;
+  const S = SIZES[D.size];
+  $('#layouts').innerHTML = PRESETS.map((p) => {
+    const res = autoLayout(D.size, D.tiles, D.order, infoFor, p.id, 1);
+    const spans = {};
+    for (const id of res.order) spans[id] = res.spans[id];
+    const { place, usedRows } = flow(res.order, spans, res.cols);
+    const rows = Math.max(res.rows, usedRows, 1);
+    const blocks = res.order
+      .map((id) => {
+        const pl = place[id];
+        const role = infoFor(D.tiles[id]).role;
+        const cls = role === 'title' ? 'is-text' : role === 'number' ? 'is-number' : '';
+        return `<span class="${cls}" style="left:calc(${(pl.x / res.cols) * 100}% + 2px);top:calc(${(pl.y / rows) * 100}% + 2px);width:calc(${(pl.w / res.cols) * 100}% - 4px);height:calc(${(pl.h / rows) * 100}% - 4px)"></span>`;
+      })
+      .join('');
+    const active = D.auto && D.preset === p.id;
+    return `<button type="button" class="layout-btn" data-preset="${p.id}" aria-pressed="${active}"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${blocks}</span>${p.name}</button>`;
+  }).join('');
+}
+
+// --- Actions ---------------------------------------------------------------------
+
+function select(id) {
+  if (selected === id) return;
+  selected = id;
+  if (adjust !== id) adjust = null;
+  render();
+  if (id && openTab && openTab !== 'tile') openSheet('tile');
+}
+
+// A new tile re-fits the whole grid in the current layout style, so it lands
+// at a sensible size. Undo puts the grid back as it was.
+function addTile(tile) {
+  change((d) => {
+    d.tiles[tile.id] = tile;
+    d.order.push(tile.id);
+    relayout(d, d.preset, d.seed);
+  });
+  select(tile.id);
+}
+
+function removeTile(id) {
+  if (!D.tiles[id]) return;
+  change((d) => {
+    delete d.tiles[id];
+    if (d.pos) delete d.pos[id];
+    d.order = d.order.filter((x) => x !== id);
+    if (d.auto && d.order.length) relayout(d);
+  });
+  if (selected === id) select(null);
+}
+
+function moveSelected(delta) {
+  const i = D.order.indexOf(selected);
+  const j = clamp(i + delta, 0, D.order.length - 1);
+  if (i === j) return;
+  change((d) => {
+    unpin();
+    const from = d.order.indexOf(selected);
+    d.order.splice(from, 1);
+    d.order.splice(clamp(from + delta, 0, d.order.length), 0, selected);
+    d.auto = false;
+  });
+}
+
+function setSpan(id, key, value) {
+  const t = D.tiles[id];
+  const v = key === 'w' ? clamp(value, MIN_SPAN, D.cols) : clamp(value, MIN_SPAN, MAX_H);
+  if (t[key] === v && shown(id)[key] === v) return;
+  change((d) => {
+    unpin();
+    d.tiles[id][key] = v;
+    d.auto = false;
+    d.pin = id;
+  });
+}
+
+function shuffle() {
+  const before = signature(D.order, D.tiles);
+  pushHistory();
+  for (let k = 0; k < 10; k++) {
+    relayout(D, D.preset, 1 + Math.floor(Math.random() * 1e6));
+    if (signature(D.order, D.tiles) !== before) break;
+  }
+  persist();
+  render();
+  const b = $('#shuffleBtn');
+  b.classList.remove('spin');
+  void b.offsetWidth;
+  b.classList.add('spin');
+}
+
+function placeMedia(ids, targetId) {
+  change((d) => {
+    const q = ids.slice();
+    const target = targetId && d.tiles[targetId];
+    if (target && q.length) {
+      if (target.kind !== 'media') Object.assign(target, { kind: 'media', zoom: 1, empty: '#2A344A' });
+      target.media = q.shift();
+      target.zoom = 1;
+    }
+    for (const id of d.order) {
+      const t = d.tiles[id];
+      if (!q.length) break;
+      if (t.kind === 'media' && !urlFor(t)) {
+        t.media = q.shift();
+        t.zoom = 1;
+      }
+    }
+    while (q.length) {
+      const t = newMediaTile();
+      t.media = q.shift();
+      d.tiles[t.id] = t;
+      d.order.push(t.id);
+    }
+    if (d.auto) relayout(d);
+  });
+}
+
+async function storeMedia(rec) {
+  const id = uid();
+  try {
+    await putBlob(id, rec.blob);
+  } catch {
+    toast('This browser is out of space, so this piece will not be kept after a refresh.');
+  }
+  urls.set(id, URL.createObjectURL(rec.blob));
+  const m = { id, type: rec.type, name: rec.name, w: rec.w, h: rec.h, dur: rec.dur };
+  media.push(m);
+  return m;
+}
+
+async function addFiles(fileList, targetId = null) {
+  const files = [...fileList];
+  if (!files.length) return;
+  const room = MAX_MEDIA - media.length;
+  if (room <= 0) {
+    toast('Bento holds 8 pieces. Remove one to add another.');
+    return;
+  }
+  const errors = [];
+  const added = [];
+  for (const f of files.slice(0, room)) {
+    try {
+      added.push(await storeMedia(await readFile(f)));
+    } catch (e) {
+      errors.push(e.message);
+    }
+  }
+  if (files.length > room) errors.push(`Only ${room} more fit. Bento holds 8 pieces.`);
+  if (added.length) placeMedia(added.map((m) => m.id), targetId);
+  if (errors.length) toast(errors[0]);
+}
+
+async function addSamples() {
+  const room = MAX_MEDIA - media.length;
+  if (room <= 0) return toast('Bento holds 8 pieces. Remove one to add another.');
+  const btn = $('#sampleBtn');
+  btn.disabled = true;
+  const recs = await makeSamples(Math.min(6, room));
+  const added = [];
+  for (const r of recs) added.push(await storeMedia(r));
+  btn.disabled = false;
+  placeMedia(added.map((m) => m.id));
+}
+
+async function removeMedia(mid) {
+  const m = mediaById(mid);
+  if (!m) return;
+  media = media.filter((x) => x.id !== mid);
+  const url = urls.get(mid);
+  urls.delete(mid);
+  imageCache.delete(mid);
+  change((d) => {
+    for (const id of d.order) if (d.tiles[id].media === mid) d.tiles[id].media = null;
+    if (d.auto) relayout(d);
+  });
+  setTimeout(() => url && URL.revokeObjectURL(url), 1000);
+  delBlob(mid).catch(() => {});
+  toast(`${m.name} removed`);
+}
+
+function useMediaInTile(mid) {
+  const sel = selected && D.tiles[selected];
+  if (sel && (sel.kind === 'media' || !urlFor(sel))) return placeMedia([mid], selected);
+  const empty = D.order.find((id) => D.tiles[id].kind === 'media' && !urlFor(D.tiles[id]));
+  if (empty) return placeMedia([mid], empty);
+  placeMedia([mid]);
+}
+
+function openPicker(targetId = null) {
+  pickTarget = targetId;
+  $('#fileInput').click();
+}
+
+// --- Export ----------------------------------------------------------------------
+
+function imageEl(mid) {
+  let img = imageCache.get(mid);
+  if (!img) {
+    img = new Image();
+    img.src = urls.get(mid);
+    imageCache.set(mid, img);
+  }
+  return img;
+}
+
+function makeVideo(mid) {
+  const v = document.createElement('video');
+  v.src = urls.get(mid);
+  v.muted = true;
+  v.playsInline = true;
+  v.setAttribute('playsinline', '');
+  v.preload = 'auto';
+  $('#offscreen').append(v);
+  return v;
+}
+
+async function exportSources() {
+  const map = new Map();
+  for (const m of media) {
+    if (!urls.has(m.id)) continue;
+    if (m.type === 'image') {
+      const img = imageEl(m.id);
+      try {
+        await img.decode();
+      } catch {}
+      map.set(m.id, img);
+    } else {
+      const v = document.querySelector(`.tile-in video[data-media="${m.id}"]`);
+      map.set(m.id, v || makeVideo(m.id));
+    }
+  }
+  return map;
+}
+
+const fileName = (ext) => `bento-${D.size.replace(':', 'x')}.${ext}`;
+
+let progressCancel = null;
+function openProgress(title, text, onCancel) {
+  $('#progressTitle').textContent = title;
+  $('#progressText').textContent = text;
+  $('#progressBar').style.width = '0%';
+  $('#progressBar').parentElement.hidden = false;
+  const btn = $('#progressCancel');
+  btn.textContent = 'Cancel';
+  btn.className = 'btn btn-soft';
+  progressCancel = onCancel;
+  $('#progressVeil').hidden = false;
+}
+function closeProgress() {
+  $('#progressVeil').hidden = true;
+  progressCancel = null;
+}
+function showReady(title, text, label, onSave) {
+  $('#progressTitle').textContent = title;
+  $('#progressText').textContent = text;
+  $('#progressBar').parentElement.hidden = true;
+  const btn = $('#progressCancel');
+  btn.textContent = label;
+  btn.className = 'btn btn-accent';
+  progressCancel = async () => {
+    closeProgress();
+    await onSave();
+  };
+  $('#progressVeil').hidden = false;
+}
+
+async function deliver(blob, name, what, note) {
+  const file = new File([blob], name, { type: blob.type });
+  if (wantsShareSheet(file)) {
+    showReady(`Your ${what} is ready`, 'Save it to your photos or send it on.', `Save ${what}`, () => shareOrDownload(blob, name));
+  } else {
+    closeProgress();
+    await shareOrDownload(blob, name);
+    toast(note || `${what[0].toUpperCase()}${what.slice(1)} saved`);
+  }
+}
+
+async function exportPicture() {
+  closeMenu();
+  openProgress('Making your picture', quality === '4k' ? 'Drawing it in 4K, so it stays sharp.' : 'Drawing it in Full HD.', closeProgress);
+  try {
+    const blob = await renderPNG(JSON.parse(snapshot()), live.place, live.rows, await exportSources(), exportScale());
+    if (!blob) throw new Error('The picture could not be made.');
+    await deliver(blob, fileName('png'), 'picture');
+  } catch (e) {
+    closeProgress();
+    toast(e.message || 'The picture could not be made.');
+  }
+}
+
+async function exportVideo() {
+  if (!hasVideoTile()) return toast('Add a video to a tile first.');
+  closeMenu();
+  const ctrl = new AbortController();
+  openProgress('Making your video', 'It records in real time, so it takes as long as the video. Keep this tab open.', () => {
+    ctrl.abort();
+    closeProgress();
+  });
+  try {
+    const sources = await exportSources();
+    const out = await renderVideo(JSON.parse(snapshot()), live.place, live.rows, sources, makeVideo, (p) => {
+      $('#progressBar').style.width = `${Math.round(p * 100)}%`;
+    }, ctrl.signal, exportScale());
+    if (!out) return;
+    await deliver(out.blob, fileName(out.ext), 'video', out.ext === 'mp4' ? 'Video saved' : 'Video saved as WebM, because this browser cannot make MP4');
+  } catch (e) {
+    closeProgress();
+    toast(e.message || 'The video could not be made.');
+  }
+}
+
+function closeAddMenu() {
+  $('#addMenu').hidden = true;
+  $('#addBtn').setAttribute('aria-expanded', 'false');
+}
+
+function closeMenu() {
+  $('#exportMenu').hidden = true;
+  $('#exportBtn').setAttribute('aria-expanded', 'false');
+}
+
+// --- Phone sheet -------------------------------------------------------------------
+
+const TAB_SECTIONS = { work: ['secWork'], layouts: ['secLayouts'], tile: ['secTile'], style: ['secGrid', 'secBg'] };
+const homes = new Map();
+let openTab = null;
+
+function openSheet(tab) {
+  if (openTab === tab) return closeSheet();
+  closeSheet();
+  openTab = tab;
+  const body = $('#sheetBody');
+  for (const id of TAB_SECTIONS[tab]) {
+    const el = document.getElementById(id);
+    homes.set(id, { parent: el.parentNode, next: el.nextSibling });
+    body.append(el);
+  }
+  $('#sheet').hidden = false;
+  $('#sheet').scrollTop = 0;
+  updateTabs();
+}
+
+function closeSheet() {
+  for (const [id, h] of homes) {
+    const el = document.getElementById(id);
+    h.parent.insertBefore(el, h.next && h.next.parentNode === h.parent ? h.next : null);
+  }
+  homes.clear();
+  $('#sheet').hidden = true;
+  openTab = null;
+  updateTabs();
+}
+
+function updateTabs() {
+  document.querySelectorAll('#tabbar button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === openTab)));
+}
+
+// --- Toast -----------------------------------------------------------------------
+
+let toastTimer = null;
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.hidden = false;
+  el.style.animation = 'none';
+  void el.offsetWidth;
+  el.style.animation = '';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), 2800);
+}
+
+// --- Pointer: select, move, resize -------------------------------------------------
+
+function cellAt(clientX, clientY) {
+  const fr = $('#frame').getBoundingClientRect();
+  const g = live.geo;
+  const px = (clientX - fr.left) / live.scale;
+  const py = (clientY - fr.top) / live.scale;
+  return {
+    x: clamp(Math.floor((px - g.pad + g.gap / 2) / (g.cw + g.gap)), 0, D.cols - 1),
+    y: clamp(Math.floor((py - g.pad + g.gap / 2) / (g.rh + g.gap)), 0, live.rows - 1),
+  };
+}
+
+// --- The line between tiles ----------------------------------------------------
+
+// A line runs along tile edges. Sliding it makes the tiles on one side
+// bigger and those on the other smaller. It reaches as far as it can while
+// there are tiles on both sides, so no tile is ever cut in two.
+function segment(dir, at, pos) {
+  const P = live.place;
+  const ids = Object.keys(P);
+  const v = dir === 'v';
+  const lo = (p) => (v ? p.y : p.x);
+  const len = (p) => (v ? p.h : p.w);
+  const end = (p) => (v ? p.x + p.w : p.y + p.h);
+  const start = (p) => (v ? p.x : p.y);
+  const covers = (p, k) => k >= lo(p) && k < lo(p) + len(p);
+  const before = (k) => ids.find((id) => end(P[id]) === at && covers(P[id], k));
+  const after = (k) => ids.find((id) => start(P[id]) === at && covers(P[id], k));
+  if (!before(pos) || !after(pos)) return null;
+  let a = pos;
+  let b = pos + 1;
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (let k = a; k < b; k++) {
+      for (const id of [before(k), after(k)]) {
+        if (!id) return null;
+        const p = P[id];
+        if (lo(p) < a) {
+          a = lo(p);
+          grew = true;
+        }
+        if (lo(p) + len(p) > b) {
+          b = lo(p) + len(p);
+          grew = true;
+        }
+      }
+    }
+  }
+  const A = new Set();
+  const B = new Set();
+  for (let k = a; k < b; k++) {
+    A.add(before(k));
+    B.add(after(k));
+  }
+  return { dir, at, a, b, A: [...A], B: [...B] };
+}
+
+function lineAt(clientX, clientY) {
+  if (!live.geo) return null;
+  const fr = $('#frame').getBoundingClientRect();
+  const g = live.geo;
+  const px = (clientX - fr.left) / live.scale;
+  const py = (clientY - fr.top) / live.scale;
+  const tol = Math.max(g.gap / 2 + 1, (phone.matches ? 12 : 7) / live.scale);
+  const col = (x) => clamp(Math.floor((x - g.pad + g.gap / 2) / (g.cw + g.gap)), 0, D.cols - 1);
+  const row = (y) => clamp(Math.floor((y - g.pad + g.gap / 2) / (g.rh + g.gap)), 0, live.rows - 1);
+  for (const id in live.place) {
+    const p = live.place[id];
+    const r = g.rects[id];
+    if (p.x + p.w < D.cols && Math.abs(px - (r.x + r.w + g.gap / 2)) <= tol && py >= r.y && py <= r.y + r.h) {
+      const s = segment('v', p.x + p.w, row(py));
+      if (s) return s;
+    }
+    if (p.y + p.h < live.rows && Math.abs(py - (r.y + r.h + g.gap / 2)) <= tol && px >= r.x && px <= r.x + r.w) {
+      const s = segment('h', p.y + p.h, col(px));
+      if (s) return s;
+    }
+  }
+  return null;
+}
+
+function showLine(s) {
+  const frame = $('#frame');
+  let el = frame.querySelector('.split-line');
+  if (!s) {
+    if (el) el.hidden = true;
+    frame.classList.remove('over-v', 'over-h');
+    return;
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'split-line';
+    frame.append(el);
+  }
+  const g = live.geo;
+  const k = live.scale;
+  const v = s.dir === 'v';
+  const across = g.pad + s.at * ((v ? g.cw : g.rh) + g.gap) - g.gap / 2;
+  const from = g.pad + s.a * ((v ? g.rh : g.cw) + g.gap);
+  const to = g.pad + s.b * ((v ? g.rh : g.cw) + g.gap) - g.gap;
+  el.hidden = false;
+  el.classList.toggle('is-v', v);
+  el.style.cssText = v
+    ? `left:${across * k - 2}px;top:${from * k}px;width:4px;height:${(to - from) * k}px`
+    : `top:${across * k - 2}px;left:${from * k}px;height:4px;width:${(to - from) * k}px`;
+  frame.classList.toggle('over-v', v);
+  frame.classList.toggle('over-h', !v);
+}
+
+function onPointerDown(e) {
+  if (e.button !== 0 || drag || resize || pan || divider) return;
+  if (e.target.closest('.add')) return;
+  const frame = $('#frame');
+  const line = !e.target.closest('.handle') && adjust === null ? lineAt(e.clientX, e.clientY) : null;
+  if (line) {
+    e.preventDefault();
+    bake();
+    compute();
+    const v = line.dir === 'v';
+    const start = {};
+    for (const id of [...line.A, ...line.B]) start[id] = { ...D.pos[id] };
+    divider = {
+      line, start, k: 0, pushed: false, x: e.clientX, y: e.clientY,
+      step: ((v ? live.geo.cw : live.geo.rh) + live.geo.gap) * live.scale,
+    };
+    showLine(line);
+    frame.classList.add('no-anim');
+    frame.setPointerCapture(e.pointerId);
+    return;
+  }
+  const tileEl = e.target.closest('.tile');
+  if (!tileEl) return select(null);
+  const id = tileEl.dataset.id;
+  const handle = e.target.closest('.handle');
+  if (handle) {
+    e.preventDefault();
+    const s = shown(id);
+    resize = {
+      id, dir: handle.dataset.dir, x: e.clientX, y: e.clientY, w0: s.w, h0: s.h,
+      sx: (live.geo.cw + live.geo.gap) * live.scale, sy: (live.geo.rh + live.geo.gap) * live.scale, pushed: false,
+    };
+    frame.setPointerCapture(e.pointerId);
+    return;
+  }
+  if (selected !== id) select(id);
+  const el = tileEls.get(id).el;
+  if (adjust === id) {
+    e.preventDefault();
+    const t = D.tiles[id];
+    const m = mediaById(t.media);
+    const r = live.geo.rects[id];
+    const b = m && mediaBox(m.w, m.h, r.w * live.scale, r.h * live.scale, t);
+    if (b) {
+      pan = { id, el, x: e.clientX, y: e.clientY, fx0: t.fx ?? 0.5, fy0: t.fy ?? 0.5, ox: r.w * live.scale - b.w, oy: r.h * live.scale - b.h, pushed: false };
+      el.classList.add('is-panning');
+      frame.setPointerCapture(e.pointerId);
+    }
+    return;
+  }
+  drag = { id, el, x: e.clientX, y: e.clientY, left: parseFloat(el.style.left), top: parseFloat(el.style.top), moving: false, cell: '' };
+  frame.setPointerCapture(e.pointerId);
+}
+
+function onPointerMove(e) {
+  if (divider) {
+    const { line, start } = divider;
+    const v = line.dir === 'v';
+    const size = v ? 'w' : 'h';
+    const pos = v ? 'x' : 'y';
+    const delta = (v ? e.clientX - divider.x : e.clientY - divider.y) / divider.step;
+    const minA = Math.min(...line.A.map((id) => start[id][size]));
+    const minB = Math.min(...line.B.map((id) => start[id][size]));
+    const k = clamp(Math.round(delta), MIN_SPAN - minA, minB - MIN_SPAN);
+    if (k === divider.k) return;
+    if (!divider.pushed) {
+      pushHistory();
+      divider.pushed = true;
+    }
+    divider.k = k;
+    for (const id of line.A) D.pos[id][size] = start[id][size] + k;
+    for (const id of line.B) {
+      D.pos[id][pos] = start[id][pos] + k;
+      D.pos[id][size] = start[id][size] - k;
+    }
+    D.auto = false;
+    compute();
+    renderFrame();
+    showLine({ ...line, at: line.at + k });
+    if (selected) renderTilePanel();
+    icons();
+    return;
+  }
+  if (!drag && !resize && !pan && e.pointerType === 'mouse') {
+    showLine(adjust === null && !e.target.closest('.handle') ? lineAt(e.clientX, e.clientY) : null);
+  }
+  if (pan) {
+    const t = D.tiles[pan.id];
+    const dx = e.clientX - pan.x;
+    const dy = e.clientY - pan.y;
+    if (!pan.pushed && Math.hypot(dx, dy) > 2) {
+      pushHistory();
+      pan.pushed = true;
+    }
+    if (!pan.pushed) return;
+    if (Math.abs(pan.ox) > 0.5) t.fx = clamp(pan.fx0 + dx / pan.ox, 0, 1);
+    if (Math.abs(pan.oy) > 0.5) t.fy = clamp(pan.fy0 + dy / pan.oy, 0, 1);
+    renderFrame();
+    return;
+  }
+  if (resize) {
+    const dx = e.clientX - resize.x;
+    const dy = e.clientY - resize.y;
+    const t = D.tiles[resize.id];
+    const now = shown(resize.id);
+    let w = now.w;
+    let h = now.h;
+    if (resize.dir.includes('e')) w = clamp(Math.round(resize.w0 + dx / resize.sx), MIN_SPAN, D.cols);
+    if (resize.dir.includes('s')) h = clamp(Math.round(resize.h0 + dy / resize.sy), MIN_SPAN, MAX_H);
+    if (w !== now.w || h !== now.h) {
+      if (!resize.pushed) {
+        pushHistory();
+        unpin();
+        resize.pushed = true;
+      }
+      t.w = w;
+      t.h = h;
+      D.auto = false;
+      D.pin = resize.id;
+      render();
+    }
+    return;
+  }
+  if (!drag) return;
+  const dx = e.clientX - drag.x;
+  const dy = e.clientY - drag.y;
+  if (!drag.moving) {
+    if (Math.hypot(dx, dy) < 5) return;
+    drag.moving = true;
+    pushHistory();
+    unpin();
+    drag.el.classList.add('is-dragging');
+  }
+  drag.el.style.left = `${drag.left + dx}px`;
+  drag.el.style.top = `${drag.top + dy}px`;
+  const cell = cellAt(e.clientX, e.clientY);
+  const key = `${cell.x},${cell.y}`;
+  if (key === drag.cell) return;
+  drag.cell = key;
+  const next = orderForDrop(D.order, live.place, drag.id, cell, D.cols);
+  if (next.join() !== D.order.join()) {
+    D.order = next;
+    D.auto = false;
+    compute();
+    renderFrame();
+    renderToolbar();
+  }
+}
+
+function onPointerUp() {
+  if (divider) {
+    const pushed = divider.pushed;
+    divider = null;
+    showLine(null);
+    $('#frame').classList.remove('no-anim');
+    if (pushed) {
+      for (const id of D.order) if (D.pos[id]) Object.assign(D.tiles[id], { w: D.pos[id].w, h: D.pos[id].h });
+      persist();
+      render();
+    }
+    return;
+  }
+  if (pan) {
+    pan.el.classList.remove('is-panning');
+    const pushed = pan.pushed;
+    pan = null;
+    if (pushed) persist();
+    return;
+  }
+  if (resize) {
+    const pushed = resize.pushed;
+    resize = null;
+    if (pushed) {
+      persist();
+      render();
+    }
+    return;
+  }
+  if (!drag) return;
+  const { moving, el } = drag;
+  drag = null;
+  if (moving) {
+    el.classList.remove('is-dragging');
+    persist();
+    requestAnimationFrame(() => render());
+  }
+}
+
+// --- Wiring ----------------------------------------------------------------------
+
+function wire() {
+  const frame = $('#frame');
+  frame.addEventListener('pointerdown', onPointerDown);
+  frame.addEventListener('pointermove', onPointerMove);
+  frame.addEventListener('pointerup', onPointerUp);
+  frame.addEventListener('pointercancel', onPointerUp);
+  frame.addEventListener('lostpointercapture', onPointerUp);
+  frame.addEventListener('pointerleave', () => {
+    if (!divider) showLine(null);
+  });
+  frame.addEventListener('click', (e) => {
+    const add = e.target.closest('.add');
+    if (add) {
+      const id = add.closest('.tile').dataset.id;
+      selected = id;
+      openPicker(id);
+    }
+  });
+  frame.addEventListener('dblclick', (e) => {
+    const tileEl = e.target.closest('.tile');
+    if (!tileEl) return;
+    const id = tileEl.dataset.id;
+    if (!urlFor(D.tiles[id])) return;
+    selected = id;
+    adjust = adjust === id ? null : id;
+    render();
+  });
+  $('#stage').addEventListener('pointerdown', (e) => {
+    if (e.target === $('#stage')) select(null);
+  });
+
+  // Drops: files from the computer, or a piece dragged from Your work.
+  let dragDepth = 0;
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    dragDepth++;
+    $('#dropVeil').hidden = false;
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) $('#dropVeil').hidden = true;
+  });
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    $('#dropVeil').hidden = true;
+    clearDropMarks();
+    if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+  });
+  const clearDropMarks = () => document.querySelectorAll('.tile.is-drop').forEach((t) => t.classList.remove('is-drop'));
+  frame.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    const tile = e.target.closest('.tile');
+    clearDropMarks();
+    if (tile) tile.classList.add('is-drop');
+  });
+  frame.addEventListener('dragleave', (e) => {
+    if (!frame.contains(e.relatedTarget)) clearDropMarks();
+  });
+  frame.addEventListener('drop', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepth = 0;
+    $('#dropVeil').hidden = true;
+    clearDropMarks();
+    const tile = e.target.closest('.tile');
+    const tileId = tile ? tile.dataset.id : null;
+    const data = e.dataTransfer.getData('text/plain');
+    if (data && data.startsWith('bento-media:')) {
+      const mid = data.slice(12);
+      if (tileId) placeMedia([mid], tileId);
+      else useMediaInTile(mid);
+    } else if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files, tileId);
+  });
+
+  // Your work
+  $('#addMediaBtn').addEventListener('click', () => openPicker(null));
+  $('#sampleBtn').addEventListener('click', addSamples);
+  $('#fileInput').addEventListener('change', (e) => {
+    const files = e.target.files;
+    const target = pickTarget;
+    pickTarget = null;
+    addFiles(files, target).finally(() => (e.target.value = ''));
+  });
+  const work = $('#workGrid');
+  work.addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-remove-media]');
+    if (rm) return removeMedia(rm.dataset.removeMedia);
+    const th = e.target.closest('.thumb');
+    if (th) useMediaInTile(th.dataset.media);
+  });
+  work.addEventListener('keydown', (e) => {
+    const th = e.target.closest('.thumb');
+    if (th && (e.key === 'Enter' || e.key === ' ') && e.target === th) {
+      e.preventDefault();
+      useMediaInTile(th.dataset.media);
+    }
+  });
+  work.addEventListener('dragstart', (e) => {
+    const th = e.target.closest('.thumb');
+    if (!th) return;
+    e.dataTransfer.setData('text/plain', `bento-media:${th.dataset.media}`);
+    e.dataTransfer.effectAllowed = 'copy';
+  });
+
+  // Layouts
+  $('#layouts').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-preset]');
+    if (b) change((d) => relayout(d, b.dataset.preset, 1));
+  });
+
+  // Top bar
+  $('#sizeSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-size]');
+    if (!b || b.dataset.size === D.size) return;
+    change((d) => {
+      d.size = b.dataset.size;
+      if (d.auto) relayout(d);
+    });
+  });
+  $('#exportBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('#exportMenu');
+    menu.hidden = !menu.hidden;
+    $('#exportBtn').setAttribute('aria-expanded', String(!menu.hidden));
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.export-wrap')) closeMenu();
+  });
+  $('#qualitySeg').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-quality]');
+    if (!b) return;
+    quality = b.dataset.quality;
+    localStorage.setItem('bento:quality', quality);
+    renderTop();
+  });
+  $('#exportPng').addEventListener('click', exportPicture);
+  $('#exportVideo').addEventListener('click', exportVideo);
+  $('#progressCancel').addEventListener('click', () => progressCancel && progressCancel());
+
+  // Toolbar
+  $('#undoBtn').addEventListener('click', undo);
+  $('#redoBtn').addEventListener('click', redo);
+  $('#addBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('#addMenu');
+    menu.hidden = !menu.hidden;
+    $('#addBtn').setAttribute('aria-expanded', String(!menu.hidden));
+  });
+  document.addEventListener('click', (e) => {
+    const make = e.target.closest('[data-new]');
+    if (make) {
+      closeAddMenu();
+      const kind = make.dataset.new;
+      return addTile(kind === 'text' ? newTextTile('New text') : kind === 'number' ? newNumberTile() : newMediaTile());
+    }
+    if (!e.target.closest('.add-wrap')) closeAddMenu();
+  });
+  $('#shuffleBtn').addEventListener('click', shuffle);
+
+  // Tile panel (rebuilt often, so listen on the section)
+  const tileSec = $('#secTile');
+  tileSec.addEventListener('click', (e) => {
+    const t = selected && D.tiles[selected];
+    if (!t) return;
+    const kind = e.target.closest('[data-kind]');
+    if (kind && kind.dataset.kind !== t.kind) {
+      return change((d) => {
+        const x = d.tiles[selected];
+        x.kind = kind.dataset.kind;
+        if (x.kind === 'text') {
+          x.text = x.text || 'New text';
+          x.color = x.color || '#E8ECF4';
+        }
+        if (x.kind === 'number') {
+          x.num = x.num || '12';
+          x.label = x.label ?? 'screens';
+          x.color = x.color || '#FF6B8B';
+        }
+        if (x.kind === 'media') {
+          x.zoom = x.zoom || 1;
+          x.empty = x.empty || '#2A344A';
+        }
+      });
+    }
+    const fit = e.target.closest('[data-fit]');
+    if (fit) return change((d) => (d.tiles[selected].fit = fit.dataset.fit));
+    if (e.target.closest('[data-adjust]')) {
+      adjust = adjust === selected ? null : selected;
+      return render();
+    }
+    if (e.target.closest('[data-recenter]')) {
+      return change((d) => Object.assign(d.tiles[selected], { fx: 0.5, fy: 0.5, zoom: 1 }));
+    }
+    const pick = e.target.closest('[data-pick]');
+    if (pick) return placeMedia([pick.dataset.pick], selected);
+    if (e.target.closest('[data-add]')) return openPicker(selected);
+    const sw = e.target.closest('[data-tile-color]');
+    if (sw) return change((d) => (d.tiles[selected].color = sw.dataset.tileColor));
+    const step = e.target.closest('[data-step]');
+    if (step) {
+      const key = step.closest('.stepper').dataset.span;
+      return setSpan(selected, key, shown(selected)[key] + Number(step.dataset.step));
+    }
+    if (e.target.closest('[data-remove-tile]')) removeTile(selected);
+  });
+  tileSec.addEventListener('focusin', (e) => {
+    if (e.target.matches('input, textarea')) beginGesture();
+  });
+  tileSec.addEventListener('focusout', (e) => {
+    if (e.target.matches('input, textarea')) endGesture();
+  });
+  tileSec.addEventListener('pointerdown', (e) => {
+    if (e.target.matches('input[type=range]')) beginGesture();
+  });
+  tileSec.addEventListener('input', (e) => {
+    const t = selected && D.tiles[selected];
+    if (!t) return;
+    beginGesture();
+    const v = e.target.value;
+    if (e.target.id === 'tileText') t.text = v;
+    else if (e.target.id === 'tileNum') t.num = v;
+    else if (e.target.id === 'tileLabel') t.label = v;
+    else if (e.target.id === 'zoomIn') {
+      t.zoom = Number(v) / 100;
+      $('#zoomOut').textContent = `${v}%`;
+      fillRange(e.target);
+    } else if (e.target.id === 'emptyIn') {
+      t.empty = v;
+      e.target.nextElementSibling.textContent = v;
+    } else if (e.target.id === 'tileColorIn') {
+      t.color = v;
+      e.target.nextElementSibling.textContent = v;
+      tileSec.querySelectorAll('[data-tile-color]').forEach((s) => s.setAttribute('aria-pressed', 'false'));
+    } else return;
+    persist();
+    render({ panels: false });
+  });
+  tileSec.addEventListener('change', (e) => {
+    if (e.target.matches('input[type=range], input[type=color]')) endGesture();
+  });
+
+  // Grid panel
+  for (const [id, key] of [
+    ['#gapIn', 'gap'],
+    ['#radiusIn', 'radius'],
+  ]) {
+    const input = $(id);
+    input.addEventListener('pointerdown', beginGesture);
+    input.addEventListener('focus', beginGesture);
+    input.addEventListener('input', () => {
+      beginGesture();
+      D[key] = Number(input.value);
+      persist();
+      render({ panels: false });
+      renderGridPanel();
+    });
+    input.addEventListener('change', endGesture);
+    input.addEventListener('blur', endGesture);
+  }
+
+  // Background panel
+  $('#bgSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-bg]');
+    if (!b || b.dataset.bg === D.bg.type) return;
+    change((d) => {
+      d.bg.type = b.dataset.bg;
+      if (d.bg.type === 'grain' && !d.bg.grain) d.bg.grain = 18;
+    });
+  });
+  $('#bgSwatches').addEventListener('click', (e) => {
+    const s = e.target.closest('[data-solid]');
+    const g = e.target.closest('[data-grad]');
+    if (s) change((d) => (d.bg.c1 = s.dataset.solid));
+    if (g) {
+      const [a, b] = g.dataset.grad.split(',');
+      change((d) => {
+        d.bg.c1 = a;
+        d.bg.c2 = b;
+      });
+    }
+  });
+  $('#bgColors').addEventListener('focusin', beginGesture);
+  $('#bgColors').addEventListener('input', (e) => {
+    beginGesture();
+    if (e.target.id === 'bgC1') D.bg.c1 = e.target.value;
+    if (e.target.id === 'bgC2') D.bg.c2 = e.target.value;
+    e.target.nextElementSibling.textContent = e.target.value;
+    document.querySelectorAll('#bgSwatches .swatch').forEach((s) => s.setAttribute('aria-pressed', 'false'));
+    persist();
+    render({ panels: false });
+  });
+  $('#bgColors').addEventListener('change', endGesture);
+  const gi = $('#grainIn');
+  gi.addEventListener('pointerdown', beginGesture);
+  gi.addEventListener('input', () => {
+    beginGesture();
+    D.bg.grain = Number(gi.value);
+    $('#grainOut').textContent = gi.value;
+    fillRange(gi);
+    persist();
+    render({ panels: false });
+  });
+  gi.addEventListener('change', endGesture);
+
+  // Phone tabs
+  $('#tabbar').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tab]');
+    if (b) openSheet(b.dataset.tab);
+  });
+  $('#sheetGrip').addEventListener('click', closeSheet);
+  phone.addEventListener('change', () => {
+    if (!phone.matches) closeSheet();
+  });
+
+  // Keyboard
+  document.addEventListener('keydown', (e) => {
+    const typing = e.target.matches('input, textarea, select, [contenteditable]');
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'z' && !typing) {
+      e.preventDefault();
+      return e.shiftKey ? redo() : undo();
+    }
+    if (mod && e.key.toLowerCase() === 'y' && !typing) {
+      e.preventDefault();
+      return redo();
+    }
+    if (e.key === 'Escape') {
+      if (!$('#exportMenu').hidden) return closeMenu();
+      if (!$('#addMenu').hidden) return closeAddMenu();
+      if (adjust) {
+        adjust = null;
+        return render();
+      }
+      if (openTab) return closeSheet();
+      if (!typing) return select(null);
+    }
+    if (typing) return;
+    const tileEl = e.target.closest && e.target.closest('.tile');
+    if (tileEl && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      const id = tileEl.dataset.id;
+      if (selected !== id) return select(id);
+      if (D.tiles[id].kind === 'media' && !urlFor(D.tiles[id])) openPicker(id);
+      return;
+    }
+    if (!selected) return;
+    const t = D.tiles[selected];
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      return removeTile(selected);
+    }
+    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (arrows[e.key]) {
+      e.preventDefault();
+      const [x, y] = arrows[e.key];
+      if (adjust === selected) {
+        // Nudge the picture: the arrow moves it the way it points.
+        const r = live.geo.rects[selected];
+        const m = mediaById(t.media);
+        const b = m && mediaBox(m.w, m.h, r.w, r.h, t);
+        if (!b) return;
+        beginGesture();
+        const step = e.shiftKey ? 0.15 : 0.05;
+        if (x && Math.abs(r.w - b.w) > 0.5) t.fx = clamp((t.fx ?? 0.5) + x * step * Math.sign(r.w - b.w), 0, 1);
+        if (y && Math.abs(r.h - b.h) > 0.5) t.fy = clamp((t.fy ?? 0.5) + y * step * Math.sign(r.h - b.h), 0, 1);
+        endGesture();
+        persist();
+        return render({ panels: false });
+      }
+      if (e.shiftKey) {
+        if (x) setSpan(selected, 'w', t.w + x);
+        if (y) setSpan(selected, 'h', t.h + y);
+      } else moveSelected(x || y * Math.max(1, Math.round(D.cols / 2)));
+      requestAnimationFrame(() => tileEls.get(selected)?.el.focus({ preventScroll: true }));
+    }
+  });
+  $('#frame').addEventListener('focusin', (e) => {
+    const tileEl = e.target.closest('.tile');
+    if (tileEl && selected !== tileEl.dataset.id && !drag) select(tileEl.dataset.id);
+  });
+
+  // Fit the preview when the space changes.
+  const ro = new ResizeObserver(() => {
+    if (!D) return;
+    const frame = $('#frame');
+    frame.classList.add('no-anim');
+    compute();
+    renderFrame();
+    requestAnimationFrame(() => frame.classList.remove('no-anim'));
+  });
+  ro.observe($('#stage'));
+}
+
+// --- Start -----------------------------------------------------------------------
+
+async function init() {
+  wire();
+  const saved = loadState();
+  if (saved && saved.design && saved.design.v === 1 && saved.design.order) {
+    D = saved.design;
+    media = Array.isArray(saved.media) ? saved.media : [];
+  }
+  const kept = [];
+  for (const m of media) {
+    try {
+      const blob = await getBlob(m.id);
+      if (blob) {
+        urls.set(m.id, URL.createObjectURL(blob));
+        kept.push(m);
+      }
+    } catch {}
+  }
+  media = kept;
+  if (!D) D = defaultDesign();
+  if (!D.fine) {
+    // Work saved before the finer grid: split every cell the same way.
+    D.cols *= FINE;
+    D.rows *= FINE;
+    for (const id in D.tiles) {
+      D.tiles[id].w *= FINE;
+      D.tiles[id].h *= FINE;
+    }
+    D.fine = FINE;
+  }
+  await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
+  render();
+  firstPaint = false;
+  setTimeout(() => document.querySelectorAll('.tile.settle').forEach((t) => t.classList.remove('settle')), 2000);
+}
+
+init();

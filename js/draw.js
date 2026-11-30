@@ -1,0 +1,409 @@
+// One set of drawing rules for the screen and the downloads, so the picture
+// you download matches what you see.
+
+import { SIZES } from './layout.js';
+
+export const FONT_STACK = 'Onest, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+export const fontStr = (weight, size) => `${weight} ${size}px ${FONT_STACK}`;
+
+// --- Colour ------------------------------------------------------------------
+
+export function hexToRgb(hex) {
+  const h = (hex || '#000').replace('#', '');
+  const v = h.length === 3 ? h.split('').map((c) => c + c).join('') : h.padEnd(6, '0');
+  return [parseInt(v.slice(0, 2), 16), parseInt(v.slice(2, 4), 16), parseInt(v.slice(4, 6), 16)];
+}
+
+export function isLight(hex) {
+  const [r, g, b] = hexToRgb(hex).map((c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.36;
+}
+
+export const textColorFor = (hex) => (isLight(hex) ? '#0B1019' : '#F5F3EF');
+
+// --- Geometry ----------------------------------------------------------------
+
+export function geometry(design, place, rows) {
+  const { w: W, h: H } = SIZES[design.size];
+  const g = design.gap;
+  const pad = g;
+  const cols = design.cols;
+  const cw = (W - 2 * pad - (cols - 1) * g) / cols;
+  const rh = (H - 2 * pad - (rows - 1) * g) / rows;
+  const rects = {};
+  for (const id in place) {
+    const p = place[id];
+    rects[id] = {
+      x: pad + p.x * (cw + g),
+      y: pad + p.y * (rh + g),
+      w: p.w * cw + (p.w - 1) * g,
+      h: p.h * rh + (p.h - 1) * g,
+    };
+  }
+  return { W, H, pad, cw, rh, gap: g, rects };
+}
+
+export const radiusFor = (design, r) => Math.max(0, Math.min(design.radius, r.w / 2, r.h / 2));
+
+// --- Text --------------------------------------------------------------------
+
+const measureCtx = document.createElement('canvas').getContext('2d');
+
+function wrap(text, size, weight, maxW) {
+  measureCtx.font = fontStr(weight, size);
+  const lines = [];
+  for (const para of String(text).split('\n')) {
+    const words = para.split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      lines.push('');
+      continue;
+    }
+    let line = words[0];
+    for (let i = 1; i < words.length; i++) {
+      const next = `${line} ${words[i]}`;
+      if (measureCtx.measureText(next).width <= maxW) line = next;
+      else {
+        lines.push(line);
+        line = words[i];
+      }
+    }
+    lines.push(line);
+  }
+  let widest = 0;
+  for (const l of lines) widest = Math.max(widest, measureCtx.measureText(l).width);
+  return { lines, widest };
+}
+
+function fit(text, weight, maxW, maxH, maxSize, minSize, lh) {
+  let lo = minSize;
+  let hi = Math.max(minSize, maxSize);
+  let best = { size: minSize, ...wrap(text, minSize, weight, maxW) };
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2;
+    const r = wrap(text, mid, weight, maxW);
+    if (r.widest <= maxW && r.lines.length * mid * lh <= maxH) {
+      best = { size: mid, ...r };
+      lo = mid;
+    } else hi = mid;
+  }
+  return best;
+}
+
+// Lines for a text or number tile, in post pixels, relative to the tile.
+export function textLines(tile, w, h) {
+  const pad = Math.max(14, Math.min(w, h) * 0.09);
+  const innerW = Math.max(10, w - pad * 2);
+  const innerH = Math.max(10, h - pad * 2);
+  const out = [];
+  if (tile.kind === 'text') {
+    const lh = 1.04;
+    const f = fit(tile.text || ' ', 700, innerW, innerH, Math.min(h * 0.42, w * 0.34, 280), 6, lh);
+    const total = f.lines.length * f.size * lh;
+    let y = h - pad - total;
+    for (const line of f.lines) {
+      out.push({ text: line, x: pad, y, size: f.size, weight: 700, lh });
+      y += f.size * lh;
+    }
+  } else if (tile.kind === 'number') {
+    const n = fit(String(tile.num ?? ''), 800, innerW, innerH * 0.66, Math.min(h * 0.62, 420), 6, 1);
+    const hasLabel = Boolean((tile.label || '').trim());
+    const l = hasLabel ? fit(tile.label, 500, innerW, innerH * 0.3, Math.max(10, n.size * 0.3), 6, 1.15) : null;
+    const space = hasLabel ? n.size * 0.1 : 0;
+    const total = n.size + space + (l ? l.lines.length * l.size * 1.15 : 0);
+    let y = h - pad - total;
+    out.push({ text: n.lines.join(' '), x: pad, y, size: n.size, weight: 800, lh: 1 });
+    y += n.size + space;
+    if (l) {
+      for (const line of l.lines) {
+        out.push({ text: line, x: pad, y, size: l.size, weight: 500, lh: 1.15, soft: true });
+        y += l.size * 1.15;
+      }
+    }
+  }
+  return out;
+}
+
+// --- Grain -------------------------------------------------------------------
+
+let grainCanvas = null;
+let grainUrl = null;
+export const GRAIN_PX = 2;
+
+export function grain() {
+  if (!grainCanvas) {
+    grainCanvas = document.createElement('canvas');
+    grainCanvas.width = grainCanvas.height = 256;
+    const ctx = grainCanvas.getContext('2d');
+    const img = ctx.createImageData(256, 256);
+    let s = 1234567;
+    for (let i = 0; i < img.data.length; i += 4) {
+      s = (s * 1103515245 + 12345) & 0x7fffffff;
+      const v = s / 0x7fffffff;
+      const on = v > 0.5 ? 255 : 0;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = on;
+      img.data[i + 3] = Math.round(Math.abs(v - 0.5) * 2 * 255);
+    }
+    ctx.putImageData(img, 0, 0);
+    grainUrl = grainCanvas.toDataURL('image/png');
+  }
+  return { canvas: grainCanvas, url: grainUrl };
+}
+
+export function cssBackground(bg) {
+  if (bg.type === 'gradient') return `linear-gradient(${bg.angle}deg, ${bg.c1}, ${bg.c2})`;
+  return bg.c1;
+}
+
+// --- Canvas drawing ----------------------------------------------------------
+
+function roundRect(ctx, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground(ctx, bg, W, H, scale) {
+  if (bg.type === 'gradient') {
+    const a = (bg.angle * Math.PI) / 180;
+    const len = Math.abs(W * Math.sin(a)) + Math.abs(H * Math.cos(a));
+    const dx = (Math.sin(a) * len) / 2;
+    const dy = (-Math.cos(a) * len) / 2;
+    const grad = ctx.createLinearGradient(W / 2 - dx, H / 2 - dy, W / 2 + dx, H / 2 + dy);
+    grad.addColorStop(0, bg.c1);
+    grad.addColorStop(1, bg.c2);
+    ctx.fillStyle = grad;
+  } else ctx.fillStyle = bg.c1;
+  ctx.fillRect(0, 0, W, H);
+  if (bg.type === 'grain' && bg.grain > 0) {
+    const pat = ctx.createPattern(grain().canvas, 'repeat');
+    if (pat.setTransform) pat.setTransform(new DOMMatrix().scale(scale * GRAIN_PX));
+    ctx.save();
+    ctx.globalAlpha = bg.grain / 100;
+    ctx.fillStyle = pat;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+}
+
+// Where a picture sits inside its tile. Fill covers the tile and crops; Fit
+// shows the whole picture. fx and fy (0 to 1) choose which part shows, the
+// same way CSS object-position does. Used by the screen and the downloads.
+export function mediaBox(sw, sh, w, h, t) {
+  if (!sw || !sh) return null;
+  const base = t.fit === 'fit' ? Math.min(w / sw, h / sh) : Math.max(w / sw, h / sh);
+  const s = base * (t.zoom || 1);
+  const dw = sw * s;
+  const dh = sh * s;
+  const fx = t.fx ?? 0.5;
+  const fy = t.fy ?? 0.5;
+  return { x: (w - dw) * fx, y: (h - dh) * fy, w: dw, h: dh };
+}
+
+// sources: Map mediaId -> HTMLImageElement | HTMLVideoElement
+export function drawDesign(ctx, design, place, rows, scale, sources) {
+  const geo = geometry(design, place, rows);
+  const W = geo.W * scale;
+  const H = geo.H * scale;
+  drawBackground(ctx, design.bg, W, H, scale);
+  for (const id of design.order) {
+    const t = design.tiles[id];
+    const r0 = geo.rects[id];
+    if (!t || !r0) continue;
+    const r = { x: r0.x * scale, y: r0.y * scale, w: r0.w * scale, h: r0.h * scale };
+    ctx.save();
+    roundRect(ctx, r.x, r.y, r.w, r.h, radiusFor(design, r0) * scale);
+    ctx.clip();
+    if (t.kind === 'media') {
+      const src = t.media ? sources.get(t.media) : null;
+      ctx.fillStyle = t.empty || '#2A344A';
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      if (src) {
+        const sw = src.videoWidth || src.naturalWidth;
+        const sh = src.videoHeight || src.naturalHeight;
+        const b = mediaBox(sw, sh, r.w, r.h, t);
+        if (b) ctx.drawImage(src, r.x + b.x, r.y + b.y, b.w, b.h);
+      }
+    } else {
+      ctx.fillStyle = t.color;
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      const ink = textColorFor(t.color);
+      ctx.textBaseline = 'middle';
+      for (const line of textLines(t, r0.w, r0.h)) {
+        ctx.font = fontStr(line.weight, line.size * scale);
+        ctx.fillStyle = ink;
+        ctx.globalAlpha = line.soft ? 0.78 : 1;
+        ctx.fillText(line.text, r.x + line.x * scale, r.y + (line.y + (line.size * line.lh) / 2) * scale);
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+  }
+}
+
+// --- Saving files ------------------------------------------------------------
+
+export function wantsShareSheet(file) {
+  return (
+    window.matchMedia('(pointer: coarse)').matches &&
+    typeof navigator.canShare === 'function' &&
+    navigator.canShare({ files: [file] })
+  );
+}
+
+export async function shareOrDownload(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (wantsShareSheet(file)) {
+    try {
+      await navigator.share({ files: [file] });
+      return 'shared';
+    } catch (e) {
+      if (e && e.name === 'AbortError') return 'cancelled';
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return 'downloaded';
+}
+
+export async function fontsReady() {
+  try {
+    await Promise.race([
+      Promise.all([document.fonts.load(fontStr(800, 40)), document.fonts.load(fontStr(700, 40)), document.fonts.load(fontStr(500, 40))]),
+      new Promise((r) => setTimeout(r, 2500)),
+    ]);
+  } catch {}
+}
+
+export async function renderPNG(design, place, rows, sources, scale = 2) {
+  await fontsReady();
+  const { w, h } = SIZES[design.size];
+  const canvas = document.createElement('canvas');
+  canvas.width = w * scale;
+  canvas.height = h * scale;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  drawDesign(ctx, design, place, rows, scale, sources);
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+}
+
+export function videoMime(big = false) {
+  if (typeof MediaRecorder === 'undefined') return null;
+  const list = [
+    ...(big ? ['video/mp4;codecs=avc1.640033', 'video/mp4;codecs=avc1.640032'] : []),
+    'video/mp4;codecs=avc1.640028',
+    'video/mp4;codecs=avc1.4d0028',
+    'video/mp4;codecs=avc1.42E01F',
+    'video/mp4',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  return list.find((t) => MediaRecorder.isTypeSupported(t)) || null;
+}
+
+// Plays every video from the start and records the design in real time.
+export async function renderVideo(design, place, rows, sources, makeVideo, onProgress, signal, scale = 1) {
+  await fontsReady();
+  const mime = videoMime(scale > 1);
+  if (!mime) throw new Error('This browser cannot record video. Try Chrome or Safari.');
+  const { w, h } = SIZES[design.size];
+  const canvas = document.createElement('canvas');
+  canvas.width = w * scale;
+  canvas.height = h * scale;
+  const ctx = canvas.getContext('2d');
+
+  const ids = [...new Set(design.order.map((id) => design.tiles[id]).filter((t) => t && t.kind === 'media' && t.media).map((t) => t.media))];
+  const local = new Map(sources);
+  const videos = [];
+  for (const mid of ids) {
+    const src = sources.get(mid);
+    if (src && src.tagName === 'VIDEO') {
+      const v = makeVideo(mid);
+      local.set(mid, v);
+      videos.push(v);
+    }
+  }
+  if (!videos.length) throw new Error('Add a video to a tile first.');
+  await Promise.all(
+    videos.map(
+      (v) =>
+        new Promise((res) => {
+          if (v.readyState >= 2) return res();
+          v.addEventListener('loadeddata', res, { once: true });
+          v.addEventListener('error', res, { once: true });
+          setTimeout(res, 6000);
+        })
+    )
+  );
+  const duration = Math.min(30, Math.max(...videos.map((v) => v.duration || 0)) || 5);
+  for (const v of videos) {
+    v.currentTime = 0;
+    v.loop = true;
+  }
+  await Promise.all(videos.map((v) => v.play().catch(() => {})));
+
+  const stream = canvas.captureStream(30);
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: scale > 1 ? 45_000_000 : 14_000_000 });
+  const chunks = [];
+  let failed = false;
+  rec.ondataavailable = (e) => e.data && e.data.size && chunks.push(e.data);
+  rec.onerror = () => (failed = true);
+  const stopped = new Promise((res) => (rec.onstop = res));
+
+  drawDesign(ctx, design, place, rows, scale, local);
+  rec.start(250);
+  const t0 = performance.now();
+  let hiddenMidway = false;
+  await new Promise((resolve) => {
+    // Browsers stop drawing in a hidden tab, which would freeze the video.
+    const onHide = () => {
+      if (document.hidden) {
+        hiddenMidway = true;
+        resolve();
+      }
+    };
+    document.addEventListener('visibilitychange', onHide, { once: true });
+    const tick = () => {
+      if (hiddenMidway) return;
+      const t = (performance.now() - t0) / 1000;
+      drawDesign(ctx, design, place, rows, scale, local);
+      onProgress(Math.min(1, t / duration));
+      if (signal.aborted || failed || t >= duration) {
+        document.removeEventListener('visibilitychange', onHide);
+        return resolve();
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  if (rec.state !== 'inactive') rec.stop();
+  await stopped;
+  for (const v of videos) {
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+    v.remove();
+  }
+  stream.getTracks().forEach((t) => t.stop());
+  if (signal.aborted) return null;
+  if (hiddenMidway) throw new Error('The video stopped because Bento was hidden. Keep this tab open while it records.');
+  if (failed || !chunks.length) {
+    throw new Error(scale > 1 ? 'This browser could not record 4K video. Choose Full HD and try again.' : 'The video could not be made.');
+  }
+  const type = mime.split(';')[0];
+  return { blob: new Blob(chunks, { type }), ext: type === 'video/mp4' ? 'mp4' : 'webm' };
+}

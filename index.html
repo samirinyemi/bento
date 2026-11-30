@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Bento: lay out your work as a designed grid</title>
+  <meta name="description" content="Drop your pictures and videos, shape them into a bento grid, and download a sharp post or slide. Nothing leaves your browser." />
+  <meta name="theme-color" content="#0B1019" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#E9EDF4" media="(prefers-color-scheme: light)" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Bento: lay out your work as a designed grid" />
+  <meta property="og:description" content="Drop your pictures and videos, shape them into a bento grid, and download a sharp post or slide." />
+  <meta property="og:image" content="og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Bento: lay out your work as a designed grid" />
+  <meta name="twitter:description" content="Drop your pictures and videos, shape them into a bento grid, and download a sharp post or slide." />
+  <meta name="twitter:image" content="og-image.png" />
+
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar card">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="brand-name">Bento</span>
+      </div>
+      <div class="sizes">
+        <div class="seg seg-pill" role="radiogroup" aria-label="Size" id="sizeSeg"></div>
+        <span class="size-px" id="sizePx"></span>
+      </div>
+      <div class="export-wrap">
+        <button class="btn btn-accent" id="exportBtn" aria-haspopup="menu" aria-expanded="false">
+          <i data-lucide="download"></i><span>Export</span><i data-lucide="chevron-down" class="chev"></i>
+        </button>
+        <div class="menu card" id="exportMenu" role="menu" hidden>
+          <div class="menu-head">
+            <span>Size</span>
+            <div class="seg" role="radiogroup" aria-label="Export size" id="qualitySeg">
+              <button type="button" role="radio" data-quality="hd">Full HD</button>
+              <button type="button" role="radio" data-quality="4k">4K</button>
+            </div>
+          </div>
+          <button class="menu-item" role="menuitem" id="exportPng">
+            <i data-lucide="image"></i>
+            <span><b>Picture</b><small id="pngSize"></small></span>
+          </button>
+          <button class="menu-item" role="menuitem" id="exportVideo">
+            <i data-lucide="film"></i>
+            <span><b>Video</b><small id="videoSize"></small></span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <aside class="panel panel-left card" id="panelLeft">
+      <section class="section" id="secWork" data-tab="work">
+        <div class="section-head">
+          <h2>Your work</h2>
+          <span class="count" id="workCount"></span>
+        </div>
+        <div class="work-grid" id="workGrid"></div>
+        <div class="work-actions">
+          <button class="btn btn-soft btn-block" id="addMediaBtn"><i data-lucide="image-plus"></i>Add pictures or videos</button>
+          <button class="btn btn-ghost btn-block" id="sampleBtn"><i data-lucide="sparkles"></i>Try a sample set</button>
+        </div>
+        <p class="hint" id="workHint">Drop up to 8 pictures or videos anywhere on the page. They stay in this browser.</p>
+      </section>
+      <section class="section" id="secLayouts" data-tab="layouts">
+        <div class="section-head"><h2>Layouts</h2></div>
+        <div class="layouts" id="layouts"></div>
+      </section>
+    </aside>
+
+    <main class="center">
+      <div class="stage card" id="stage">
+        <div class="frame" id="frame" aria-label="Your bento grid"></div>
+        <div class="drop-veil" id="dropVeil" hidden><span><i data-lucide="image-plus"></i>Drop to add</span></div>
+      </div>
+      <div class="toolbar card">
+        <div class="tools">
+          <button class="icon-btn" id="undoBtn" aria-label="Undo"><i data-lucide="undo-2"></i></button>
+          <button class="icon-btn" id="redoBtn" aria-label="Redo"><i data-lucide="redo-2"></i></button>
+          <span class="divider" aria-hidden="true"></span>
+          <div class="add-wrap">
+            <button class="btn btn-soft btn-add" id="addBtn" aria-haspopup="menu" aria-expanded="false"><i data-lucide="plus"></i>Add</button>
+            <div class="menu card menu-up" id="addMenu" role="menu" hidden>
+              <button class="menu-item" role="menuitem" data-new="media"><i data-lucide="image"></i><span><b>Picture tile</b><small>For a picture or a video</small></span></button>
+              <button class="menu-item" role="menuitem" data-new="text"><i data-lucide="type"></i><span><b>Text tile</b><small>A title or a short line</small></span></button>
+              <button class="menu-item" role="menuitem" data-new="number"><i data-lucide="hash"></i><span><b>Number tile</b><small>A big number and a label</small></span></button>
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-raised btn-shuffle" id="shuffleBtn"><i data-lucide="shuffle"></i><span>Shuffle</span></button>
+        <div class="status" id="status" aria-live="polite"></div>
+      </div>
+    </main>
+
+    <aside class="panel panel-right card" id="panelRight">
+      <section class="section" id="secTile" data-tab="tile"></section>
+      <section class="section" id="secGrid" data-tab="style">
+        <div class="section-head"><h2>Grid</h2></div>
+        <label class="slider"><span>Gap</span><input type="range" min="0" max="64" step="1" id="gapIn" /><output id="gapOut"></output></label>
+        <label class="slider"><span>Corners</span><input type="range" min="0" max="96" step="1" id="radiusIn" /><output id="radiusOut"></output></label>
+      </section>
+      <section class="section" id="secBg" data-tab="style">
+        <div class="section-head"><h2>Background</h2></div>
+        <div class="seg" role="radiogroup" aria-label="Background type" id="bgSeg"></div>
+        <div class="swatches" id="bgSwatches"></div>
+        <div class="field-row" id="bgColors"></div>
+        <label class="slider" id="grainRow"><span>Grain</span><input type="range" min="0" max="60" step="1" id="grainIn" /><output id="grainOut"></output></label>
+      </section>
+    </aside>
+
+    <nav class="tabbar card" id="tabbar" aria-label="Panels">
+      <button data-tab="work"><i data-lucide="images"></i><span>Work</span></button>
+      <button data-tab="layouts"><i data-lucide="layout-grid"></i><span>Layouts</span></button>
+      <button data-tab="tile"><i data-lucide="square-mouse-pointer"></i><span>Tile</span></button>
+      <button data-tab="style"><i data-lucide="palette"></i><span>Style</span></button>
+    </nav>
+    <div class="sheet card" id="sheet" hidden>
+      <div class="sheet-grip" id="sheetGrip"><span></span></div>
+      <div class="sheet-body" id="sheetBody"></div>
+    </div>
+  </div>
+
+  <div class="progress-veil" id="progressVeil" hidden>
+    <div class="progress card" role="dialog" aria-modal="true" aria-labelledby="progressTitle">
+      <h2 id="progressTitle">Making your video</h2>
+      <p id="progressText">It records in real time, so this takes as long as the video.</p>
+      <div class="bar"><div id="progressBar"></div></div>
+      <button class="btn btn-soft" id="progressCancel">Cancel</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <input type="file" id="fileInput" accept="image/*,video/*" multiple hidden />
+  <div class="offscreen" id="offscreen" aria-hidden="true"></div>
+</body>
+</html>
