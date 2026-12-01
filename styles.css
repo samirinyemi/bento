@@ -185,8 +185,8 @@ h2 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 .work-actions { display: flex; flex-direction: column; gap: 6px; }
 
 /* Layouts */
-.layouts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.layout-btn { border: 0; background: transparent; padding: 0; display: flex; flex-direction: column; gap: 6px; align-items: stretch; color: var(--muted); font-size: 11.5px; font-weight: 500; }
+.layouts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px 8px; }
+.layout-btn { border: 0; background: transparent; padding: 0; display: flex; flex-direction: column; gap: 5px; align-items: stretch; color: var(--muted); font-size: 11px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .layout-btn .mini {
   position: relative; border-radius: 9px; background: var(--page); outline: 1.5px solid transparent; outline-offset: 0; transition: outline-color 150ms, transform 100ms ease-out;
 }
@@ -194,7 +194,7 @@ h2 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 .layout-btn[aria-pressed="true"] { color: var(--text); }
 .layout-btn[aria-pressed="true"] .mini { outline-color: var(--accent); }
 .layout-btn:active .mini { transform: scale(0.97); }
-.mini span { position: absolute; border-radius: 3px; background: var(--line-2); }
+.mini span { position: absolute; border-radius: 2px; background: var(--line-2); }
 .mini span.is-text { background: var(--muted); }
 .mini span.is-number { background: var(--accent); }
 

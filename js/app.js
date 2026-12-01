@@ -1,5 +1,6 @@
 import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
 import { toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt } from './free.js';
+import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
 import {
@@ -94,6 +95,17 @@ const MAX_H = MAX_ROWS * FINE;
 const MIN_SPAN = 2; // the smallest a tile can get, in fine steps
 
 function relayout(d, preset = d.preset, seed = d.seed) {
+  if (isRecipe(preset)) {
+    // A hand-shaped starting layout: exact places, editable straight away.
+    const F = buildRecipe(preset, d.size, d.tiles, d.order, infoFor, seed);
+    d.free = F;
+    d.order = d.order.filter((id) => F[id]).sort((a, b) => F[a].y - F[b].y || F[a].x - F[b].x);
+    d.preset = preset;
+    d.seed = seed;
+    d.auto = true;
+    d.pin = null;
+    return;
+  }
   const res = autoLayout(d.size, d.tiles, d.order, infoFor, preset, seed);
   d.cols = res.cols * FINE;
   d.rows = res.rows * FINE;
@@ -639,23 +651,32 @@ function renderLayouts() {
   if (key === layoutsKey) return;
   layoutsKey = key;
   const S = SIZES[D.size];
-  $('#layouts').innerHTML = PRESETS.map((p) => {
-    const res = autoLayout(D.size, D.tiles, D.order, infoFor, p.id, 1);
-    const spans = {};
-    for (const id of res.order) spans[id] = res.spans[id];
-    const { place, usedRows } = flow(res.order, spans, res.cols);
-    const rows = Math.max(res.rows, usedRows, 1);
-    const blocks = res.order
+  const mini = (p, frac) =>
+    D.order
+      .filter((id) => frac[id])
       .map((id) => {
-        const pl = place[id];
+        const f = frac[id];
         const role = infoFor(D.tiles[id]).role;
         const cls = role === 'title' ? 'is-text' : role === 'number' ? 'is-number' : '';
-        return `<span class="${cls}" style="left:calc(${(pl.x / res.cols) * 100}% + 2px);top:calc(${(pl.y / rows) * 100}% + 2px);width:calc(${(pl.w / res.cols) * 100}% - 4px);height:calc(${(pl.h / rows) * 100}% - 4px)"></span>`;
+        return `<span class="${cls}" style="left:calc(${f.x * 100}% + 1.5px);top:calc(${f.y * 100}% + 1.5px);width:calc(${f.w * 100}% - 3px);height:calc(${f.h * 100}% - 3px)"></span>`;
       })
       .join('');
-    const active = D.auto && D.preset === p.id;
-    return `<button type="button" class="layout-btn" data-preset="${p.id}" aria-pressed="${active}"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${blocks}</span>${p.name}</button>`;
-  }).join('');
+  const all = [...PRESETS, ...RECIPES];
+  $('#layouts').innerHTML = all
+    .map((p) => {
+      let frac;
+      if (isRecipe(p.id)) frac = buildRecipe(p.id, D.size, D.tiles, D.order, infoFor, 1);
+      else {
+        const res = autoLayout(D.size, D.tiles, D.order, infoFor, p.id, 1);
+        const spans = {};
+        for (const id of res.order) spans[id] = res.spans[id];
+        const { place: pl, usedRows } = flow(res.order, spans, res.cols);
+        frac = toFree(pl, res.cols, Math.max(res.rows, usedRows, 1));
+      }
+      const active = D.auto && D.preset === p.id;
+      return `<button type="button" class="layout-btn" data-preset="${p.id}" aria-pressed="${active}"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${mini(p, frac)}</span>${p.name}</button>`;
+    })
+    .join('');
 }
 
 // --- Actions ---------------------------------------------------------------------
@@ -702,6 +723,7 @@ function moveSelected(delta) {
       const a = d.free[selected];
       d.free[selected] = d.free[other];
       d.free[other] = a;
+      d.auto = false;
     });
   }
   const i = D.order.indexOf(selected);
@@ -726,6 +748,7 @@ function stepSize(id, key, dir) {
   const edge = key === 'w' ? 'e' : 's';
   const now = key === 'w' ? f.x + f.w : f.y + f.h;
   moveEdge(D.free, start, id, edge, now + dir * 0.03, minFrac(key === 'w' ? 'v' : 'h'));
+  D.auto = false;
   persist();
   render();
 }
@@ -1182,19 +1205,38 @@ function onPointerDown(e) {
 function firstMove(state) {
   if (state.moved) return;
   state.moved = true;
+  D.auto = false;
   undoStack.push(state.before);
   if (undoStack.length > 80) undoStack.shift();
   redoStack = [];
 }
 
+// One redraw per screen frame while dragging, with the newest position.
+let moveQueued = null;
 function onPointerMove(e) {
+  if (divider || resize) {
+    const first = !moveQueued;
+    moveQueued = { clientX: e.clientX, clientY: e.clientY, altKey: e.altKey, target: e.target, pointerType: e.pointerType };
+    if (first) {
+      requestAnimationFrame(() => {
+        const ev = moveQueued;
+        moveQueued = null;
+        if (divider || resize) applyMove(ev);
+      });
+    }
+    return;
+  }
+  applyMove(e);
+}
+
+function applyMove(e) {
   if (divider) {
     const { line, start } = divider;
     const v = line.dir === 'v';
     const { w: W, h: H } = SIZES[D.size];
     const A = (v ? W : H) - D.gap;
     let to = line.at + (v ? e.clientX - divider.x : e.clientY - divider.y) / live.scale / A;
-    const snapped = snapTo(to, start, line.dir, new Set([...line.A, ...line.B]), 8 / live.scale / A);
+    const snapped = e.altKey ? null : snapTo(to, start, line.dir, new Set([...line.A, ...line.B]), 4 / live.scale / A, { a: line.a, b: line.b });
     if (snapped !== null) to = snapped;
     firstMove(divider);
     const at = slideLine(D.free, start, line, to, minFrac(line.dir));
@@ -1202,8 +1244,6 @@ function onPointerMove(e) {
     renderFrame();
     showLine({ ...line, at });
     showGuides(snapped !== null && Math.abs(at - snapped) < 1e-9 ? [{ dir: line.dir, at }] : []);
-    if (selected) renderTilePanel();
-    icons();
     return;
   }
   if (!drag && !resize && !pan && e.pointerType === 'mouse') {
@@ -1239,7 +1279,7 @@ function onPointerMove(e) {
     firstMove(resize);
     if (dir.includes('e')) {
       let to = me.x + me.w + (e.clientX - resize.x) / live.scale / AW;
-      const sn = snapTo(to, start, 'v', skip, 8 / live.scale / AW);
+      const sn = e.altKey ? null : snapTo(to, start, 'v', skip, 4 / live.scale / AW, { a: me.y, b: me.y + me.h });
       if (sn !== null) to = sn;
       const at = moveEdge(D.free, start, id, 'e', to, minFrac('v'));
       if (sn !== null && Math.abs(at - sn) < 1e-9) guides.push({ dir: 'v', at });
@@ -1247,7 +1287,7 @@ function onPointerMove(e) {
     if (dir.includes('s')) {
       const mid = cloneFree(D.free);
       let to = me.y + me.h + (e.clientY - resize.y) / live.scale / AH;
-      const sn = snapTo(to, start, 'h', skip, 8 / live.scale / AH);
+      const sn = e.altKey ? null : snapTo(to, start, 'h', skip, 4 / live.scale / AH, { a: me.x, b: me.x + me.w });
       if (sn !== null) to = sn;
       const at = moveEdge(D.free, mid, id, 's', to, minFrac('h'));
       if (sn !== null && Math.abs(at - sn) < 1e-9) guides.push({ dir: 'h', at });
@@ -1255,8 +1295,6 @@ function onPointerMove(e) {
     compute();
     renderFrame();
     showGuides(guides);
-    renderTilePanel();
-    icons();
     return;
   }
   if (!drag) return;
@@ -1326,6 +1364,7 @@ function onPointerUp() {
         const a = D.free[id];
         D.free[id] = D.free[target];
         D.free[target] = a;
+        D.auto = false;
       }
     }
     persist();

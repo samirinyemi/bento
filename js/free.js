@@ -123,13 +123,21 @@ export function moveEdge(F, start, id, edge, to, min) {
 }
 
 // Gentle snap: the closest edge of another tile, if within `tol`.
-export function snapTo(value, F, dir, skip, tol) {
+// Only edges of tiles near the moving edge count (`near` is the span along
+// the edge, from a to b), so a grid-shaped layout does not feel stepped.
+export function snapTo(value, F, dir, skip, tol, near) {
   const v = dir === 'v';
   let best = null;
   const cands = [0, 1];
   for (const id in F) {
     if (skip.has(id)) continue;
     const f = F[id];
+    if (near) {
+      const lo = v ? f.y : f.x;
+      const hi = lo + (v ? f.h : f.w);
+      const reach = (near.b - near.a) * 0.6 + 0.05;
+      if (hi < near.a - reach || lo > near.b + reach) continue;
+    }
     cands.push(v ? f.x : f.y, v ? f.x + f.w : f.y + f.h);
   }
   for (const c of cands) {
