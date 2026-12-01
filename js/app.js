@@ -1164,7 +1164,7 @@ function onPointerDown(e) {
     divider = { line: l, start: cloneFree(D.free), x: e.clientX, y: e.clientY, before, moved: false };
     showLine(l);
     frame.classList.add('no-anim');
-    frame.setPointerCapture(e.pointerId);
+    capture(frame, e.pointerId);
     return;
   }
   const tileEl = e.target.closest('.tile');
@@ -1176,7 +1176,7 @@ function onPointerDown(e) {
     goFree();
     resize = { id, dir: handle.dataset.dir, x: e.clientX, y: e.clientY, start: cloneFree(D.free), before, moved: false };
     frame.classList.add('no-anim');
-    frame.setPointerCapture(e.pointerId);
+    capture(frame, e.pointerId);
     return;
   }
   if (selected !== id) select(id);
@@ -1194,12 +1194,19 @@ function onPointerDown(e) {
         dx0: t.dx || 0, dy0: t.dy || 0, w: r.w * live.scale, h: r.h * live.scale,
       };
       el.classList.add('is-panning');
-      frame.setPointerCapture(e.pointerId);
+      capture(frame, e.pointerId);
     }
     return;
   }
   drag = { id, el, x: e.clientX, y: e.clientY, left: parseFloat(el.style.left), top: parseFloat(el.style.top), moving: false, cell: '', target: null };
-  frame.setPointerCapture(e.pointerId);
+  capture(frame, e.pointerId);
+}
+
+// Keep receiving the pointer while dragging; harmless if the browser says no.
+function capture(el, id) {
+  try {
+    el.setPointerCapture(id);
+  } catch {}
 }
 
 function firstMove(state) {
