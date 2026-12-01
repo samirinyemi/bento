@@ -1,8 +1,9 @@
 import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
+import { toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt } from './free.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
 import {
-  geometry, radiusFor, textLines, textColorFor, isLight, grain, GRAIN_PX, cssBackground, mediaBox,
+  geometry, freeGeometry, radiusFor, textLines, textColorFor, isLight, grain, GRAIN_PX, cssBackground, mediaBox,
   renderPNG, renderVideo, shareOrDownload, wantsShareSheet, videoMime,
 } from './draw.js';
 
@@ -99,37 +100,26 @@ function relayout(d, preset = d.preset, seed = d.seed) {
   d.order = res.order;
   for (const id in res.spans) Object.assign(d.tiles[id], { w: res.spans[id].w * FINE, h: res.spans[id].h * FINE });
   d.fine = FINE;
-  d.pos = null;
+  d.free = null;
   d.preset = preset;
   d.seed = seed;
   d.auto = true;
   d.pin = null;
 }
 
-// Two ways a layout is held. After a line between tiles has been slid, each
-// tile's exact place is kept in D.pos. Otherwise tiles flow into the grid in
-// order (like a Figma grid), which is what moving and resizing a tile use.
-function syncFromPos() {
-  const P = D.pos;
-  for (const id of D.order) if (P[id]) Object.assign(D.tiles[id], { w: P[id].w, h: P[id].h });
-  const key = (id) => (P[id] ? P[id].y * 10000 + P[id].x : 1e9);
-  D.order = D.order.slice().sort((a, b) => key(a) - key(b));
-}
-
+// Two ways a layout is held. Layouts, Shuffle and moving tiles let them flow
+// into the grid (like a Figma grid). Once a person drags an edge or the line
+// between tiles, each tile keeps an exact place in D.free (see free.js), and
+// nothing fills empty space by itself.
 function compute() {
-  let place;
-  let usedRows = 0;
-  if (D.pos && !D.order.every((id) => D.pos[id])) {
-    syncFromPos();
-    D.pos = null;
+  if (D.free && !D.order.every((id) => D.free[id])) D.free = null;
+  if (D.free) {
+    live.place = D.free;
+    live.usedRows = live.rows = Math.max(1, D.rows);
+    live.geo = freeGeometry(D);
+    return;
   }
-  if (D.pos) {
-    place = {};
-    for (const id of D.order) {
-      place[id] = { ...D.pos[id] };
-      usedRows = Math.max(usedRows, place[id].y + place[id].h);
-    }
-  } else ({ place, usedRows } = flow(D.order, D.tiles, D.cols));
+  const { place, usedRows } = flow(D.order, D.tiles, D.cols);
   live.usedRows = usedRows;
   live.rows = Math.max(D.rows, usedRows, 1);
   const { w: W, h: H } = SIZES[D.size];
@@ -139,33 +129,39 @@ function compute() {
   live.geo = geometry(D, live.place, live.rows);
 }
 
-// The size a tile shows at, which can be larger than its setting after it
-// grows into a gap.
-const shown = (id) => live.place[id] || D.tiles[id];
-
-// Keep exactly what is on screen: sizes, order and each tile's place.
-function bake() {
+// Flow mode only: keep the sizes and order on screen, so moving a tile starts
+// from exactly what the person sees.
+function unpin() {
+  if (D.free) return;
   const P = live.place;
   for (const id of D.order) if (P[id]) Object.assign(D.tiles[id], { w: P[id].w, h: P[id].h });
   const key = (id) => (P[id] ? P[id].y * 10000 + P[id].x : 1e9);
   D.order = D.order.slice().sort((a, b) => key(a) - key(b));
-  D.pos = {};
-  for (const id of D.order) if (P[id]) D.pos[id] = { x: P[id].x, y: P[id].y, w: P[id].w, h: P[id].h };
   D.rows = live.rows;
   D.pin = null;
 }
 
-// Before moving or resizing a tile: start from what is on screen, then let
-// the tiles flow again so the others can make room.
-function unpin() {
-  bake();
-  D.pos = null;
+// Switch to holding exact places, starting from what is on screen.
+function goFree() {
+  if (D.free) return;
+  unpin();
+  D.free = toFree(live.place, D.cols, live.rows);
+  D.auto = false;
+  compute();
+}
+
+const currentFree = () => D.free || toFree(live.place, D.cols, live.rows);
+
+// The smallest a tile can get, as a fraction of the frame, across or down.
+function minFrac(dir) {
+  const { w: W, h: H } = SIZES[D.size];
+  return 56 / ((dir === 'v' ? W : H) - D.gap);
 }
 
 // A tile's real size in the 1x post, in pixels, for labels.
-function pxOf(s) {
-  const g = live.geo;
-  return { w: Math.round(s.w * g.cw + (s.w - 1) * g.gap), h: Math.round(s.h * g.rh + (s.h - 1) * g.gap) };
+function pxOf(id) {
+  const r = live.geo && live.geo.rects[id];
+  return r ? { w: Math.round(r.w), h: Math.round(r.h) } : { w: 0, h: 0 };
 }
 
 // --- History and saving ----------------------------------------------------------
@@ -349,21 +345,28 @@ function makeTileEl(id, i) {
   const inner = document.createElement('div');
   inner.className = 'tile-in';
   el.append(inner);
+  // Unclipped pictures live here: the same box, but nothing is cut off.
+  const spill = document.createElement('div');
+  spill.className = 'tile-spill';
+  el.append(spill);
   if (firstPaint && !reduceMotion.matches) {
     el.classList.add('settle');
     el.style.setProperty('--d', `${120 + i * 70}ms`);
   }
-  return { el, inner, sig: '', deco: null };
+  return { el, inner, spill, sig: '', deco: null };
 }
 
 function fillTile(rec, t, r, scale) {
   const url = urlFor(t);
   const m = url && mediaById(t.media);
-  const sig = t.kind === 'media' ? `m|${m ? m.id : ''}` : `t|${t.kind}`;
-  const { inner } = rec;
+  const unclipped = t.kind === 'media' && t.clip === false;
+  const sig = t.kind === 'media' ? `m|${m ? m.id : ''}|${unclipped}` : `t|${t.kind}`;
+  const { inner, spill } = rec;
+  rec.el.style.zIndex = unclipped ? '3' : '';
   if (rec.sig !== sig) {
     rec.sig = sig;
     inner.innerHTML = '';
+    spill.innerHTML = '';
     if (t.kind === 'media') {
       if (m && m.type === 'video') {
         const v = document.createElement('video');
@@ -375,7 +378,7 @@ function fillTile(rec, t, r, scale) {
         v.setAttribute('playsinline', '');
         v.setAttribute('muted', '');
         v.dataset.media = m.id;
-        inner.append(v);
+        (unclipped ? spill : inner).append(v);
         v.play().catch(() => {});
         const mark = document.createElement('span');
         mark.className = 'video-mark';
@@ -386,7 +389,7 @@ function fillTile(rec, t, r, scale) {
         img.src = url;
         img.alt = '';
         img.draggable = false;
-        inner.append(img);
+        (unclipped ? spill : inner).append(img);
       } else {
         inner.innerHTML = '<div class="empty"><button type="button" class="add" aria-label="Add a picture or video to this tile"><i data-lucide="image-plus"></i></button></div>';
       }
@@ -396,7 +399,7 @@ function fillTile(rec, t, r, scale) {
   }
   if (t.kind === 'media') {
     inner.style.background = t.empty || '#2A344A';
-    const media = inner.querySelector('img, video');
+    const media = (unclipped ? spill : inner).querySelector('img, video');
     const b = media && m && mediaBox(m.w, m.h, r.w * scale, r.h * scale, t);
     if (b) {
       media.style.left = `${b.x}px`;
@@ -422,8 +425,8 @@ function fillTile(rec, t, r, scale) {
 function decorate(rec, id, i, t) {
   const sel = selected === id;
   rec.el.classList.toggle('is-selected', sel);
-  const s = shown(id);
-  rec.el.setAttribute('aria-label', `Tile ${i + 1}, ${kindName(t).toLowerCase()}, ${pxOf(s).w} by ${pxOf(s).h} pixels`);
+  const px = pxOf(id);
+  rec.el.setAttribute('aria-label', `Tile ${i + 1}, ${kindName(t).toLowerCase()}, ${px.w} by ${px.h} pixels`);
   rec.el.setAttribute('aria-pressed', String(sel));
   if (sel && !rec.deco) {
     const deco = document.createElement('div');
@@ -438,7 +441,7 @@ function decorate(rec, id, i, t) {
   }
   const adjusting = sel && adjust === id;
   rec.el.classList.toggle('is-adjusting', adjusting);
-  if (sel) rec.deco.querySelector('.tag').textContent = adjusting ? 'Drag to move the picture' : `Tile ${i + 1} · ${kindName(t)} · ${pxOf(s).w} × ${pxOf(s).h}`;
+  if (sel) rec.deco.querySelector('.tag').textContent = adjusting ? 'Drag to move the picture' : `Tile ${i + 1} · ${kindName(t)} · ${px.w} × ${px.h}`;
 }
 
 function renderToolbar() {
@@ -536,7 +539,14 @@ function renderTilePanel() {
         ]
           .map(([k, l]) => `<button type="button" role="radio" data-fit="${k}" aria-checked="${fit === k}">${l}</button>`)
           .join('')}</div>
-        <label class="slider"><span>Zoom</span><input type="range" min="100" max="300" step="1" value="${z}" id="zoomIn" /><output id="zoomOut">${z}%</output></label>
+        <div class="field-row"><span>Clip content</span><div class="seg seg-small" role="radiogroup" aria-label="Clip content">${[
+          ['on', 'On'],
+          ['off', 'Off'],
+        ]
+          .map(([k, l]) => `<button type="button" role="radio" data-clip="${k}" aria-checked="${(t.clip === false ? 'off' : 'on') === k}">${l}</button>`)
+          .join('')}</div></div>
+        ${t.clip === false ? '<p class="hint">The picture can now spill over the tiles around it. Move picture lets you drag it past the edges.</p>' : ''}
+        <label class="slider"><span>Zoom</span><input type="range" min="${t.clip === false ? 20 : 100}" max="400" step="1" value="${z}" id="zoomIn" /><output id="zoomOut">${z}%</output></label>
         <div class="row-actions">
           <button type="button" class="btn ${moving ? 'btn-accent' : 'btn-soft'}" data-adjust aria-pressed="${moving}"><i data-lucide="${moving ? 'check' : 'move'}"></i>${moving ? 'Done' : 'Move picture'}</button>
           <button type="button" class="btn btn-ghost" data-recenter><i data-lucide="rotate-ccw"></i>Reset</button>
@@ -554,18 +564,11 @@ function renderTilePanel() {
     html += `<div class="field-label">Tile colour</div>${swatchesHTML(TILE_COLORS, t.color, 'data-tile-color')}
       <div class="field-row"><span>Custom</span>${colorFieldHTML('tileColorIn', t.color, 'Custom tile colour')}</div>`;
   }
-  const s = shown(selected);
-  const px = pxOf(s);
+  const px = pxOf(selected);
   html += `<div class="field-row"><span>Width</span>${stepperHTML('w', px.w, 'Narrower', 'Wider')}</div>
     <div class="field-row"><span>Height</span>${stepperHTML('h', px.h, 'Shorter', 'Taller')}</div>
     <div class="row-actions"><button type="button" class="btn btn-danger" data-remove-tile><i data-lucide="trash-2"></i>Remove tile</button></div>`;
   sec.innerHTML = html;
-  sec.querySelectorAll('.stepper').forEach((s) => {
-    const key = s.dataset.span;
-    const now = shown(selected);
-    s.querySelector('[data-step="-1"]').disabled = now[key] <= MIN_SPAN;
-    s.querySelector('[data-step="1"]').disabled = key === 'w' ? now.w >= D.cols : now.h >= MAX_H;
-  });
   sec.querySelectorAll('input[type=range]').forEach(fillRange);
 }
 
@@ -680,7 +683,7 @@ function removeTile(id) {
   if (!D.tiles[id]) return;
   change((d) => {
     delete d.tiles[id];
-    if (d.pos) delete d.pos[id];
+    if (d.free) delete d.free[id];
     d.order = d.order.filter((x) => x !== id);
     if (d.auto && d.order.length) relayout(d);
   });
@@ -688,6 +691,19 @@ function removeTile(id) {
 }
 
 function moveSelected(delta) {
+  if (D.free) {
+    // Hand-shaped: swap places with the next tile in reading order.
+    const F = D.free;
+    const ord = D.order.slice().sort((p, q) => F[p].y - F[q].y || F[p].x - F[q].x);
+    const i = ord.indexOf(selected);
+    const other = ord[clamp(i + delta, 0, ord.length - 1)];
+    if (!other || other === selected) return;
+    return change((d) => {
+      const a = d.free[selected];
+      d.free[selected] = d.free[other];
+      d.free[other] = a;
+    });
+  }
   const i = D.order.indexOf(selected);
   const j = clamp(i + delta, 0, D.order.length - 1);
   if (i === j) return;
@@ -700,16 +716,18 @@ function moveSelected(delta) {
   });
 }
 
-function setSpan(id, key, value) {
-  const t = D.tiles[id];
-  const v = key === 'w' ? clamp(value, MIN_SPAN, D.cols) : clamp(value, MIN_SPAN, MAX_H);
-  if (t[key] === v && shown(id)[key] === v) return;
-  change((d) => {
-    unpin();
-    d.tiles[id][key] = v;
-    d.auto = false;
-    d.pin = id;
-  });
+// Width and Height buttons, and Shift + arrow keys: a small step, the same way
+// as pulling the edge (into empty space it grows; a neighbour shrinks).
+function stepSize(id, key, dir) {
+  pushHistory();
+  goFree();
+  const start = cloneFree(D.free);
+  const f = start[id];
+  const edge = key === 'w' ? 'e' : 's';
+  const now = key === 'w' ? f.x + f.w : f.y + f.h;
+  moveEdge(D.free, start, id, edge, now + dir * 0.03, minFrac(key === 'w' ? 'v' : 'h'));
+  persist();
+  render();
 }
 
 function shuffle() {
@@ -1021,120 +1039,107 @@ function cellAt(clientX, clientY) {
   };
 }
 
-// --- The line between tiles ----------------------------------------------------
+// --- Lines, edges and moving tiles ---------------------------------------------------
 
-// A line runs along tile edges. Sliding it makes the tiles on one side
-// bigger and those on the other smaller. It reaches as far as it can while
-// there are tiles on both sides, so no tile is ever cut in two.
-function segment(dir, at, pos) {
-  const P = live.place;
-  const ids = Object.keys(P);
-  const v = dir === 'v';
-  const lo = (p) => (v ? p.y : p.x);
-  const len = (p) => (v ? p.h : p.w);
-  const end = (p) => (v ? p.x + p.w : p.y + p.h);
-  const start = (p) => (v ? p.x : p.y);
-  const covers = (p, k) => k >= lo(p) && k < lo(p) + len(p);
-  const before = (k) => ids.find((id) => end(P[id]) === at && covers(P[id], k));
-  const after = (k) => ids.find((id) => start(P[id]) === at && covers(P[id], k));
-  if (!before(pos) || !after(pos)) return null;
-  let a = pos;
-  let b = pos + 1;
-  for (let grew = true; grew; ) {
-    grew = false;
-    for (let k = a; k < b; k++) {
-      for (const id of [before(k), after(k)]) {
-        if (!id) return null;
-        const p = P[id];
-        if (lo(p) < a) {
-          a = lo(p);
-          grew = true;
-        }
-        if (lo(p) + len(p) > b) {
-          b = lo(p) + len(p);
-          grew = true;
-        }
-      }
-    }
-  }
-  const A = new Set();
-  const B = new Set();
-  for (let k = a; k < b; k++) {
-    A.add(before(k));
-    B.add(after(k));
-  }
-  return { dir, at, a, b, A: [...A], B: [...B] };
+// A screen point as fractions of the frame's content area.
+function fracAt(clientX, clientY) {
+  const fr = $('#frame').getBoundingClientRect();
+  const { w: W, h: H } = SIZES[D.size];
+  const g = D.gap;
+  const px = (clientX - fr.left) / live.scale;
+  const py = (clientY - fr.top) / live.scale;
+  return { x: (px - g / 2) / (W - g), y: (py - g / 2) / (H - g), AW: W - g, AH: H - g };
 }
 
 function lineAt(clientX, clientY) {
   if (!live.geo) return null;
-  const fr = $('#frame').getBoundingClientRect();
-  const g = live.geo;
-  const px = (clientX - fr.left) / live.scale;
-  const py = (clientY - fr.top) / live.scale;
-  const tol = Math.max(g.gap / 2 + 1, (phone.matches ? 12 : 7) / live.scale);
-  const col = (x) => clamp(Math.floor((x - g.pad + g.gap / 2) / (g.cw + g.gap)), 0, D.cols - 1);
-  const row = (y) => clamp(Math.floor((y - g.pad + g.gap / 2) / (g.rh + g.gap)), 0, live.rows - 1);
-  for (const id in live.place) {
-    const p = live.place[id];
-    const r = g.rects[id];
-    if (p.x + p.w < D.cols && Math.abs(px - (r.x + r.w + g.gap / 2)) <= tol && py >= r.y && py <= r.y + r.h) {
-      const s = segment('v', p.x + p.w, row(py));
-      if (s) return s;
+  const F = currentFree();
+  const p = fracAt(clientX, clientY);
+  const tolPx = Math.max(D.gap / 2 + 1, (phone.matches ? 12 : 7) / live.scale);
+  const tx = tolPx / p.AW;
+  const ty = tolPx / p.AH;
+  for (const id in F) {
+    const f = F[id];
+    const right = f.x + f.w;
+    if (right < 1 - 1e-4 && Math.abs(p.x - right) <= tx && p.y >= f.y && p.y <= f.y + f.h) {
+      const l = lineThrough(F, 'v', right, p.y);
+      if (l) return l;
     }
-    if (p.y + p.h < live.rows && Math.abs(py - (r.y + r.h + g.gap / 2)) <= tol && px >= r.x && px <= r.x + r.w) {
-      const s = segment('h', p.y + p.h, col(px));
-      if (s) return s;
+    const bottom = f.y + f.h;
+    if (bottom < 1 - 1e-4 && Math.abs(p.y - bottom) <= ty && p.x >= f.x && p.x <= f.x + f.w) {
+      const l = lineThrough(F, 'h', bottom, p.x);
+      if (l) return l;
     }
   }
   return null;
 }
 
+// The pink line along a tile edge, and the thin snap guides across the frame.
+function frameMark(cls) {
+  const frame = $('#frame');
+  let el = frame.querySelector(`.${cls}`);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = cls;
+    frame.append(el);
+  }
+  return el;
+}
+
 function showLine(s) {
   const frame = $('#frame');
-  let el = frame.querySelector('.split-line');
+  const el = frameMark('split-line');
   if (!s) {
-    if (el) el.hidden = true;
+    el.hidden = true;
     frame.classList.remove('over-v', 'over-h');
     return;
   }
-  if (!el) {
-    el = document.createElement('div');
-    el.className = 'split-line';
-    frame.append(el);
-  }
-  const g = live.geo;
+  const { w: W, h: H } = SIZES[D.size];
+  const g = D.gap;
   const k = live.scale;
   const v = s.dir === 'v';
-  const across = g.pad + s.at * ((v ? g.cw : g.rh) + g.gap) - g.gap / 2;
-  const from = g.pad + s.a * ((v ? g.rh : g.cw) + g.gap);
-  const to = g.pad + s.b * ((v ? g.rh : g.cw) + g.gap) - g.gap;
+  const AW = W - g;
+  const AH = H - g;
+  const across = g / 2 + s.at * (v ? AW : AH);
+  const from = g / 2 + s.a * (v ? AH : AW) + g / 2;
+  const to = g / 2 + s.b * (v ? AH : AW) - g / 2;
   el.hidden = false;
-  el.classList.toggle('is-v', v);
   el.style.cssText = v
-    ? `left:${across * k - 2}px;top:${from * k}px;width:4px;height:${(to - from) * k}px`
-    : `top:${across * k - 2}px;left:${from * k}px;height:4px;width:${(to - from) * k}px`;
+    ? `left:${across * k - 2}px;top:${from * k}px;width:4px;height:${Math.max(4, (to - from) * k)}px`
+    : `top:${across * k - 2}px;left:${from * k}px;height:4px;width:${Math.max(4, (to - from) * k)}px`;
   frame.classList.toggle('over-v', v);
   frame.classList.toggle('over-h', !v);
+}
+
+function showGuides(list) {
+  const frame = $('#frame');
+  frame.querySelectorAll('.snap-guide').forEach((g) => g.remove());
+  const { w: W, h: H } = SIZES[D.size];
+  const g = D.gap;
+  for (const s of list || []) {
+    const el = document.createElement('div');
+    el.className = 'snap-guide';
+    const v = s.dir === 'v';
+    const at = (g / 2 + s.at * ((v ? W : H) - g)) * live.scale;
+    el.style.cssText = v ? `left:${at - 0.5}px;top:0;bottom:0;width:1px` : `top:${at - 0.5}px;left:0;right:0;height:1px`;
+    frame.append(el);
+  }
 }
 
 function onPointerDown(e) {
   if (e.button !== 0 || drag || resize || pan || divider) return;
   if (e.target.closest('.add')) return;
   const frame = $('#frame');
-  const line = !e.target.closest('.handle') && adjust === null ? lineAt(e.clientX, e.clientY) : null;
+  const handle = e.target.closest('.handle');
+  const line = !handle && adjust === null ? lineAt(e.clientX, e.clientY) : null;
   if (line) {
     e.preventDefault();
-    bake();
-    compute();
-    const v = line.dir === 'v';
-    const start = {};
-    for (const id of [...line.A, ...line.B]) start[id] = { ...D.pos[id] };
-    divider = {
-      line, start, k: 0, pushed: false, x: e.clientX, y: e.clientY,
-      step: ((v ? live.geo.cw : live.geo.rh) + live.geo.gap) * live.scale,
-    };
-    showLine(line);
+    const before = snapshot();
+    goFree();
+    const p = fracAt(e.clientX, e.clientY);
+    const l = lineThrough(D.free, line.dir, line.at, line.dir === 'v' ? p.y : p.x) || line;
+    divider = { line: l, start: cloneFree(D.free), x: e.clientX, y: e.clientY, before, moved: false };
+    showLine(l);
     frame.classList.add('no-anim');
     frame.setPointerCapture(e.pointerId);
     return;
@@ -1142,14 +1147,12 @@ function onPointerDown(e) {
   const tileEl = e.target.closest('.tile');
   if (!tileEl) return select(null);
   const id = tileEl.dataset.id;
-  const handle = e.target.closest('.handle');
   if (handle) {
     e.preventDefault();
-    const s = shown(id);
-    resize = {
-      id, dir: handle.dataset.dir, x: e.clientX, y: e.clientY, w0: s.w, h0: s.h,
-      sx: (live.geo.cw + live.geo.gap) * live.scale, sy: (live.geo.rh + live.geo.gap) * live.scale, pushed: false,
-    };
+    const before = snapshot();
+    goFree();
+    resize = { id, dir: handle.dataset.dir, x: e.clientX, y: e.clientY, start: cloneFree(D.free), before, moved: false };
+    frame.classList.add('no-anim');
     frame.setPointerCapture(e.pointerId);
     return;
   }
@@ -1162,41 +1165,43 @@ function onPointerDown(e) {
     const r = live.geo.rects[id];
     const b = m && mediaBox(m.w, m.h, r.w * live.scale, r.h * live.scale, t);
     if (b) {
-      pan = { id, el, x: e.clientX, y: e.clientY, fx0: t.fx ?? 0.5, fy0: t.fy ?? 0.5, ox: r.w * live.scale - b.w, oy: r.h * live.scale - b.h, pushed: false };
+      pan = {
+        id, el, x: e.clientX, y: e.clientY, pushed: false, free: t.clip === false,
+        fx0: t.fx ?? 0.5, fy0: t.fy ?? 0.5, ox: r.w * live.scale - b.w, oy: r.h * live.scale - b.h,
+        dx0: t.dx || 0, dy0: t.dy || 0, w: r.w * live.scale, h: r.h * live.scale,
+      };
       el.classList.add('is-panning');
       frame.setPointerCapture(e.pointerId);
     }
     return;
   }
-  drag = { id, el, x: e.clientX, y: e.clientY, left: parseFloat(el.style.left), top: parseFloat(el.style.top), moving: false, cell: '' };
+  drag = { id, el, x: e.clientX, y: e.clientY, left: parseFloat(el.style.left), top: parseFloat(el.style.top), moving: false, cell: '', target: null };
   frame.setPointerCapture(e.pointerId);
+}
+
+function firstMove(state) {
+  if (state.moved) return;
+  state.moved = true;
+  undoStack.push(state.before);
+  if (undoStack.length > 80) undoStack.shift();
+  redoStack = [];
 }
 
 function onPointerMove(e) {
   if (divider) {
     const { line, start } = divider;
     const v = line.dir === 'v';
-    const size = v ? 'w' : 'h';
-    const pos = v ? 'x' : 'y';
-    const delta = (v ? e.clientX - divider.x : e.clientY - divider.y) / divider.step;
-    const minA = Math.min(...line.A.map((id) => start[id][size]));
-    const minB = Math.min(...line.B.map((id) => start[id][size]));
-    const k = clamp(Math.round(delta), MIN_SPAN - minA, minB - MIN_SPAN);
-    if (k === divider.k) return;
-    if (!divider.pushed) {
-      pushHistory();
-      divider.pushed = true;
-    }
-    divider.k = k;
-    for (const id of line.A) D.pos[id][size] = start[id][size] + k;
-    for (const id of line.B) {
-      D.pos[id][pos] = start[id][pos] + k;
-      D.pos[id][size] = start[id][size] - k;
-    }
-    D.auto = false;
+    const { w: W, h: H } = SIZES[D.size];
+    const A = (v ? W : H) - D.gap;
+    let to = line.at + (v ? e.clientX - divider.x : e.clientY - divider.y) / live.scale / A;
+    const snapped = snapTo(to, start, line.dir, new Set([...line.A, ...line.B]), 8 / live.scale / A);
+    if (snapped !== null) to = snapped;
+    firstMove(divider);
+    const at = slideLine(D.free, start, line, to, minFrac(line.dir));
     compute();
     renderFrame();
-    showLine({ ...line, at: line.at + k });
+    showLine({ ...line, at });
+    showGuides(snapped !== null && Math.abs(at - snapped) < 1e-9 ? [{ dir: line.dir, at }] : []);
     if (selected) renderTilePanel();
     icons();
     return;
@@ -1213,32 +1218,45 @@ function onPointerMove(e) {
       pan.pushed = true;
     }
     if (!pan.pushed) return;
-    if (Math.abs(pan.ox) > 0.5) t.fx = clamp(pan.fx0 + dx / pan.ox, 0, 1);
-    if (Math.abs(pan.oy) > 0.5) t.fy = clamp(pan.fy0 + dy / pan.oy, 0, 1);
+    if (pan.free) {
+      t.dx = pan.dx0 + dx / pan.w;
+      t.dy = pan.dy0 + dy / pan.h;
+    } else {
+      if (Math.abs(pan.ox) > 0.5) t.fx = clamp(pan.fx0 + dx / pan.ox, 0, 1);
+      if (Math.abs(pan.oy) > 0.5) t.fy = clamp(pan.fy0 + dy / pan.oy, 0, 1);
+    }
     renderFrame();
     return;
   }
   if (resize) {
-    const dx = e.clientX - resize.x;
-    const dy = e.clientY - resize.y;
-    const t = D.tiles[resize.id];
-    const now = shown(resize.id);
-    let w = now.w;
-    let h = now.h;
-    if (resize.dir.includes('e')) w = clamp(Math.round(resize.w0 + dx / resize.sx), MIN_SPAN, D.cols);
-    if (resize.dir.includes('s')) h = clamp(Math.round(resize.h0 + dy / resize.sy), MIN_SPAN, MAX_H);
-    if (w !== now.w || h !== now.h) {
-      if (!resize.pushed) {
-        pushHistory();
-        unpin();
-        resize.pushed = true;
-      }
-      t.w = w;
-      t.h = h;
-      D.auto = false;
-      D.pin = resize.id;
-      render();
+    const { id, start, dir } = resize;
+    const { w: W, h: H } = SIZES[D.size];
+    const AW = W - D.gap;
+    const AH = H - D.gap;
+    const me = start[id];
+    const skip = new Set([id]);
+    const guides = [];
+    firstMove(resize);
+    if (dir.includes('e')) {
+      let to = me.x + me.w + (e.clientX - resize.x) / live.scale / AW;
+      const sn = snapTo(to, start, 'v', skip, 8 / live.scale / AW);
+      if (sn !== null) to = sn;
+      const at = moveEdge(D.free, start, id, 'e', to, minFrac('v'));
+      if (sn !== null && Math.abs(at - sn) < 1e-9) guides.push({ dir: 'v', at });
     }
+    if (dir.includes('s')) {
+      const mid = cloneFree(D.free);
+      let to = me.y + me.h + (e.clientY - resize.y) / live.scale / AH;
+      const sn = snapTo(to, start, 'h', skip, 8 / live.scale / AH);
+      if (sn !== null) to = sn;
+      const at = moveEdge(D.free, mid, id, 's', to, minFrac('h'));
+      if (sn !== null && Math.abs(at - sn) < 1e-9) guides.push({ dir: 'h', at });
+    }
+    compute();
+    renderFrame();
+    showGuides(guides);
+    renderTilePanel();
+    icons();
     return;
   }
   if (!drag) return;
@@ -1253,6 +1271,17 @@ function onPointerMove(e) {
   }
   drag.el.style.left = `${drag.left + dx}px`;
   drag.el.style.top = `${drag.top + dy}px`;
+  if (D.free) {
+    // Hand-shaped: drop on another tile to swap places.
+    const p = fracAt(e.clientX, e.clientY);
+    const target = tileAt(D.free, p.x, p.y, drag.id);
+    if (target !== drag.target) {
+      if (drag.target) tileEls.get(drag.target)?.el.classList.remove('is-drop');
+      if (target) tileEls.get(target)?.el.classList.add('is-drop');
+      drag.target = target;
+    }
+    return;
+  }
   const cell = cellAt(e.clientX, e.clientY);
   const key = `${cell.x},${cell.y}`;
   if (key === drag.cell) return;
@@ -1268,16 +1297,15 @@ function onPointerMove(e) {
 }
 
 function onPointerUp() {
-  if (divider) {
-    const pushed = divider.pushed;
+  if (divider || resize) {
+    const moved = (divider || resize).moved;
     divider = null;
+    resize = null;
     showLine(null);
+    showGuides([]);
     $('#frame').classList.remove('no-anim');
-    if (pushed) {
-      for (const id of D.order) if (D.pos[id]) Object.assign(D.tiles[id], { w: D.pos[id].w, h: D.pos[id].h });
-      persist();
-      render();
-    }
+    if (moved) persist();
+    render();
     return;
   }
   if (pan) {
@@ -1287,20 +1315,19 @@ function onPointerUp() {
     if (pushed) persist();
     return;
   }
-  if (resize) {
-    const pushed = resize.pushed;
-    resize = null;
-    if (pushed) {
-      persist();
-      render();
-    }
-    return;
-  }
   if (!drag) return;
-  const { moving, el } = drag;
+  const { moving, el, target, id } = drag;
   drag = null;
   if (moving) {
     el.classList.remove('is-dragging');
+    if (target) {
+      tileEls.get(target)?.el.classList.remove('is-drop');
+      if (D.free) {
+        const a = D.free[id];
+        D.free[id] = D.free[target];
+        D.free[target] = a;
+      }
+    }
     persist();
     requestAnimationFrame(() => render());
   }
@@ -1496,6 +1523,19 @@ function wire() {
         }
       });
     }
+    const clip = e.target.closest('[data-clip]');
+    if (clip) {
+      return change((d) => {
+        const x = d.tiles[selected];
+        if (clip.dataset.clip === 'off') x.clip = false;
+        else {
+          delete x.clip;
+          delete x.dx;
+          delete x.dy;
+          x.zoom = Math.max(1, x.zoom || 1);
+        }
+      });
+    }
     const fit = e.target.closest('[data-fit]');
     if (fit) return change((d) => (d.tiles[selected].fit = fit.dataset.fit));
     if (e.target.closest('[data-adjust]')) {
@@ -1513,7 +1553,7 @@ function wire() {
     const step = e.target.closest('[data-step]');
     if (step) {
       const key = step.closest('.stepper').dataset.span;
-      return setSpan(selected, key, shown(selected)[key] + Number(step.dataset.step));
+      return stepSize(selected, key, Number(step.dataset.step));
     }
     if (e.target.closest('[data-remove-tile]')) removeTile(selected);
   });
@@ -1675,6 +1715,13 @@ function wire() {
         if (!b) return;
         beginGesture();
         const step = e.shiftKey ? 0.15 : 0.05;
+        if (t.clip === false) {
+          t.dx = (t.dx || 0) + x * step * 0.5;
+          t.dy = (t.dy || 0) + y * step * 0.5;
+          endGesture();
+          persist();
+          return render({ panels: false });
+        }
         if (x && Math.abs(r.w - b.w) > 0.5) t.fx = clamp((t.fx ?? 0.5) + x * step * Math.sign(r.w - b.w), 0, 1);
         if (y && Math.abs(r.h - b.h) > 0.5) t.fy = clamp((t.fy ?? 0.5) + y * step * Math.sign(r.h - b.h), 0, 1);
         endGesture();
@@ -1682,9 +1729,9 @@ function wire() {
         return render({ panels: false });
       }
       if (e.shiftKey) {
-        if (x) setSpan(selected, 'w', t.w + x);
-        if (y) setSpan(selected, 'h', t.h + y);
-      } else moveSelected(x || y * Math.max(1, Math.round(D.cols / 2)));
+        if (x) stepSize(selected, 'w', x);
+        if (y) stepSize(selected, 'h', y);
+      } else moveSelected(x || y * (D.free ? 2 : Math.max(1, Math.round(D.cols / 2))));
       requestAnimationFrame(() => tileEls.get(selected)?.el.focus({ preventScroll: true }));
     }
   });
@@ -1735,6 +1782,14 @@ async function init() {
       D.tiles[id].h *= FINE;
     }
     D.fine = FINE;
+  }
+  if (D.pos) {
+    // Work saved with exact places in grid steps: keep them, as fractions.
+    let rows = D.rows || 1;
+    for (const id in D.pos) rows = Math.max(rows, D.pos[id].y + D.pos[id].h);
+    D.free = toFree(D.pos, D.cols, rows);
+    D.rows = rows;
+    delete D.pos;
   }
   await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
   render();

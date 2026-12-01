@@ -46,6 +46,27 @@ export function geometry(design, place, rows) {
   return { W, H, pad, cw, rh, gap: g, rects };
 }
 
+// Hand-shaped layouts: each tile's place is a fraction of the content area,
+// tiles touching edge to edge; half the gap is taken from each side here.
+// For a layout that came from the grid, this gives exactly the same boxes.
+export function freeGeometry(design) {
+  const { w: W, h: H } = SIZES[design.size];
+  const g = design.gap;
+  const AW = W - g;
+  const AH = H - g;
+  const rects = {};
+  for (const id in design.free) {
+    const f = design.free[id];
+    rects[id] = {
+      x: g / 2 + f.x * AW + g / 2,
+      y: g / 2 + f.y * AH + g / 2,
+      w: Math.max(1, f.w * AW - g),
+      h: Math.max(1, f.h * AH - g),
+    };
+  }
+  return { W, H, pad: g, gap: g, AW, AH, rects, free: true };
+}
+
 export const radiusFor = (design, r) => Math.max(0, Math.min(design.radius, r.w / 2, r.h / 2));
 
 // --- Text --------------------------------------------------------------------
@@ -202,6 +223,10 @@ export function mediaBox(sw, sh, w, h, t) {
   const s = base * (t.zoom || 1);
   const dw = sw * s;
   const dh = sh * s;
+  if (t.clip === false) {
+    // Unclipped: the picture can sit anywhere, even past the tile's edges.
+    return { x: (w - dw) / 2 + (t.dx || 0) * w, y: (h - dh) / 2 + (t.dy || 0) * h, w: dw, h: dh };
+  }
   const fx = t.fx ?? 0.5;
   const fy = t.fy ?? 0.5;
   return { x: (w - dw) * fx, y: (h - dh) * fy, w: dw, h: dh };
@@ -209,10 +234,11 @@ export function mediaBox(sw, sh, w, h, t) {
 
 // sources: Map mediaId -> HTMLImageElement | HTMLVideoElement
 export function drawDesign(ctx, design, place, rows, scale, sources) {
-  const geo = geometry(design, place, rows);
+  const geo = design.free ? freeGeometry(design) : geometry(design, place, rows);
   const W = geo.W * scale;
   const H = geo.H * scale;
   drawBackground(ctx, design.bg, W, H, scale);
+  const spill = [];
   for (const id of design.order) {
     const t = design.tiles[id];
     const r0 = geo.rects[id];
@@ -229,7 +255,8 @@ export function drawDesign(ctx, design, place, rows, scale, sources) {
         const sw = src.videoWidth || src.naturalWidth;
         const sh = src.videoHeight || src.naturalHeight;
         const b = mediaBox(sw, sh, r.w, r.h, t);
-        if (b) ctx.drawImage(src, r.x + b.x, r.y + b.y, b.w, b.h);
+        if (b && t.clip === false) spill.push({ src, x: r.x + b.x, y: r.y + b.y, w: b.w, h: b.h });
+        else if (b) ctx.drawImage(src, r.x + b.x, r.y + b.y, b.w, b.h);
       }
     } else {
       ctx.fillStyle = t.color;
@@ -246,6 +273,8 @@ export function drawDesign(ctx, design, place, rows, scale, sources) {
     }
     ctx.restore();
   }
+  // Unclipped pictures go on top of every tile, uncut.
+  for (const p of spill) ctx.drawImage(p.src, p.x, p.y, p.w, p.h);
 }
 
 // --- Saving files ------------------------------------------------------------
