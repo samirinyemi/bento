@@ -255,7 +255,13 @@ h2 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 .handle::after { content: ""; position: absolute; inset: -10px; }
 .handle-e { right: -7px; top: 50%; width: 6px; height: 28px; margin-top: -14px; cursor: ew-resize; }
 .handle-s { bottom: -7px; left: 50%; width: 28px; height: 6px; margin-left: -14px; cursor: ns-resize; }
-.handle-se { right: -8px; bottom: -8px; width: 12px; height: 12px; cursor: nwse-resize; }
+.handle-w { left: -7px; top: 50%; width: 6px; height: 28px; margin-top: -14px; cursor: ew-resize; }
+.handle-n { top: -7px; left: 50%; width: 28px; height: 6px; margin-left: -14px; cursor: ns-resize; }
+.handle-se, .handle-nw, .handle-ne, .handle-sw { width: 12px; height: 12px; }
+.handle-se { right: -8px; bottom: -8px; cursor: nwse-resize; }
+.handle-nw { left: -8px; top: -8px; cursor: nwse-resize; }
+.handle-ne { right: -8px; top: -8px; cursor: nesw-resize; }
+.handle-sw { left: -8px; bottom: -8px; cursor: nesw-resize; }
 .drop-veil {
   position: absolute; inset: 10px; border-radius: 12px; border: 2px dashed var(--accent); background: var(--accent-soft);
   display: grid; place-items: center; pointer-events: none; animation: fade 150ms ease-out;

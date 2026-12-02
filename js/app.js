@@ -444,7 +444,8 @@ function decorate(rec, id, i, t) {
     const deco = document.createElement('div');
     deco.style.display = 'contents';
     deco.innerHTML =
-      '<span class="tag"></span><span class="handle handle-e" data-dir="e"></span><span class="handle handle-s" data-dir="s"></span><span class="handle handle-se" data-dir="se"></span>';
+      '<span class="tag"></span>' +
+      ['n', 'e', 's', 'w', 'nw', 'ne', 'se', 'sw'].map((d) => `<span class="handle handle-${d}" data-dir="${d}"></span>`).join('');
     rec.el.append(deco);
     rec.deco = deco;
   } else if (!sel && rec.deco) {
@@ -1284,19 +1285,23 @@ function applyMove(e) {
     const skip = new Set([id]);
     const guides = [];
     firstMove(resize);
-    if (dir.includes('e')) {
-      let to = me.x + me.w + (e.clientX - resize.x) / live.scale / AW;
+    // Left or right edge first, then top or bottom, so corners do both.
+    const hx = dir.includes('e') ? 'e' : dir.includes('w') ? 'w' : null;
+    const hy = dir.includes('s') ? 's' : dir.includes('n') ? 'n' : null;
+    if (hx) {
+      let to = (hx === 'e' ? me.x + me.w : me.x) + (e.clientX - resize.x) / live.scale / AW;
       const sn = e.altKey ? null : snapTo(to, start, 'v', skip, 4 / live.scale / AW, { a: me.y, b: me.y + me.h });
       if (sn !== null) to = sn;
-      const at = moveEdge(D.free, start, id, 'e', to, minFrac('v'));
+      const at = moveEdge(D.free, start, id, hx, to, minFrac('v'));
       if (sn !== null && Math.abs(at - sn) < 1e-9) guides.push({ dir: 'v', at });
     }
-    if (dir.includes('s')) {
+    if (hy) {
       const mid = cloneFree(D.free);
-      let to = me.y + me.h + (e.clientY - resize.y) / live.scale / AH;
-      const sn = e.altKey ? null : snapTo(to, start, 'h', skip, 4 / live.scale / AH, { a: me.x, b: me.x + me.w });
+      const now = mid[id];
+      let to = (hy === 's' ? me.y + me.h : me.y) + (e.clientY - resize.y) / live.scale / AH;
+      const sn = e.altKey ? null : snapTo(to, start, 'h', skip, 4 / live.scale / AH, { a: now.x, b: now.x + now.w });
       if (sn !== null) to = sn;
-      const at = moveEdge(D.free, mid, id, 's', to, minFrac('h'));
+      const at = moveEdge(D.free, mid, id, hy, to, minFrac('h'));
       if (sn !== null && Math.abs(at - sn) < 1e-9) guides.push({ dir: 'h', at });
     }
     compute();

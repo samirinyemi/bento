@@ -82,15 +82,47 @@ export function slideLine(F, start, line, to, min) {
   return at;
 }
 
-// Move one tile's right ('e') or bottom ('s') edge to `to`. Into empty space
-// it simply grows. Into a neighbour, the neighbour shrinks to make room.
+// Move one tile's edge to `to`: right ('e'), bottom ('s'), left ('w') or
+// top ('n'). Into empty space it simply grows. Into a neighbour, the
+// neighbour shrinks to make room. The opposite edge stays where it is.
 export function moveEdge(F, start, id, edge, to, min) {
-  const v = edge === 'e';
+  const v = edge === 'e' || edge === 'w';
   const p = v ? 'x' : 'y';
   const s = v ? 'w' : 'h';
   const q = v ? 'y' : 'x';
   const t = v ? 'h' : 'w';
   const me = start[id];
+  if (edge === 'w' || edge === 'n') {
+    const far = me[p] + me[s];
+    const from = me[p];
+    let target = Math.min(far - min, Math.max(0, to));
+    const pushed = [];
+    if (target < from) {
+      for (const other in start) {
+        if (other === id) continue;
+        const o = start[other];
+        if (!overlaps(me[q], me[q] + me[t], o[q], o[q] + o[t])) continue;
+        const oEnd = o[p] + o[s];
+        if (oEnd > from + 1e-4) continue; // not on this side
+        if (oEnd <= target) continue; // not reached
+        pushed.push(other);
+        target = Math.max(target, o[p] + min);
+      }
+    }
+    target = Math.min(far - min, target);
+    F[id][p] = target;
+    F[id][s] = far - target;
+    for (const other in start) {
+      if (other === id) continue;
+      F[other][p] = start[other][p];
+      F[other][s] = start[other][s];
+    }
+    for (const other of pushed) {
+      const o = start[other];
+      if (o[p] + o[s] > target) F[other][s] = target - o[p];
+    }
+    return target;
+  }
   const from = me[p] + me[s];
   let target = Math.max(me[p] + min, Math.min(1, to));
   const pushed = [];
