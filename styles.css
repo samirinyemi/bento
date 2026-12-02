@@ -165,14 +165,20 @@ h2 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 
 /* Work */
 .work-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.work-grid:empty { display: none; }
 .thumb {
   position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--raised); border: 0; padding: 0;
   transition: transform 100ms ease-out, box-shadow 150ms;
 }
 .thumb img, .thumb video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
 .thumb:hover { box-shadow: 0 0 0 2px var(--line-2); }
-.thumb.is-used::after { content: ""; position: absolute; left: 6px; bottom: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px rgba(0,0,0,0.25); }
+.used-mark {
+  position: absolute; left: 4px; bottom: 4px; display: flex; align-items: center; gap: 2px; pointer-events: none;
+  background: var(--accent); color: var(--on-accent); border-radius: 999px; padding: 1px 6px 1px 4px; font-size: 10.5px; font-weight: 600;
+}
+.used-mark svg { width: 10px; height: 10px; stroke-width: 3; }
+/* Not used yet: a little quieter, so the used ones stand out. */
+.thumb.is-unused img, .thumb.is-unused video { opacity: 0.55; transition: opacity 150ms; }
+.thumb.is-unused:hover img, .thumb.is-unused:hover video { opacity: 1; }
 .thumb .badge { position: absolute; right: 5px; bottom: 5px; background: rgba(11, 16, 25, 0.72); color: #fff; border-radius: 6px; padding: 1px 5px; font-size: 10.5px; display: flex; align-items: center; gap: 3px; }
 .thumb .badge svg { width: 10px; height: 10px; }
 .thumb .remove {

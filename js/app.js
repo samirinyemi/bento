@@ -587,18 +587,28 @@ function thumbInner(m) {
 
 let workKey = '';
 function renderWork() {
-  const used = new Set(D.order.map((id) => D.tiles[id]).filter((t) => t && t.kind === 'media' && t.media).map((t) => t.media));
-  const key = media.map((m) => m.id + (used.has(m.id) ? '1' : '0')).join(',');
-  $('#workCount').textContent = media.length ? String(media.length) : '';
+  // How many tiles show each picture: one picture can be in several tiles.
+  const uses = new Map();
+  for (const id of D.order) {
+    const t = D.tiles[id];
+    if (t && t.kind === 'media' && t.media) uses.set(t.media, (uses.get(t.media) || 0) + 1);
+  }
+  const usedCount = media.filter((m) => uses.has(m.id)).length;
+  const key = media.map((m) => m.id + ':' + (uses.get(m.id) || 0)).join(',');
+  $('#workCount').textContent = media.length ? `${usedCount} of ${media.length} used` : '';
   $('#workHint').hidden = media.length > 0;
   if (key === workKey) return;
   workKey = key;
-  $('#workGrid').innerHTML = media
-    .map(
-      (m) =>
-        `<div class="thumb${used.has(m.id) ? ' is-used' : ''}" draggable="true" data-media="${m.id}" tabindex="0" role="button" aria-label="Put ${esc(m.name)} in a tile">${thumbInner(m)}<button type="button" class="remove" data-remove-media="${m.id}" aria-label="Remove ${esc(m.name)}"><i data-lucide="x"></i></button></div>`
-    )
-    .join('');
+  $('#workGrid').innerHTML =
+    media
+      .map((m) => {
+        const n = uses.get(m.id) || 0;
+        const label = n ? `${esc(m.name)}, in ${n} tile${n > 1 ? 's' : ''}` : `${esc(m.name)}, not used yet`;
+        const mark = n ? `<span class="used-mark"><i data-lucide="check"></i>${n > 1 ? `${n}×` : 'Used'}</span>` : '';
+        return `<div class="thumb${n ? ' is-used' : ' is-unused'}" draggable="true" data-media="${m.id}" tabindex="0" role="button" aria-label="Put ${label} in a tile">${thumbInner(m)}${mark}<button type="button" class="remove" data-remove-media="${m.id}" aria-label="Remove ${esc(m.name)}"><i data-lucide="x"></i></button></div>`;
+      })
+      .join('') +
+    '<button type="button" class="thumb add-thumb" id="addMediaBtn" aria-label="Add pictures or videos"><i data-lucide="plus"></i></button>';
 }
 
 function swatchesHTML(list, current, attr) {
@@ -1685,7 +1695,6 @@ function wire() {
   });
 
   // Your work
-  $('#addMediaBtn').addEventListener('click', () => openPicker(null));
   $('#sampleBtn').addEventListener('click', addSamples);
   $('#fileInput').addEventListener('change', (e) => {
     const files = e.target.files;
@@ -1697,6 +1706,7 @@ function wire() {
   work.addEventListener('click', (e) => {
     const rm = e.target.closest('[data-remove-media]');
     if (rm) return removeMedia(rm.dataset.removeMedia);
+    if (e.target.closest('#addMediaBtn')) return openPicker(null);
     const th = e.target.closest('.thumb');
     if (th) useMediaInTile(th.dataset.media);
   });
