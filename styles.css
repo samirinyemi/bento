@@ -431,3 +431,6 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 .handle-arm.is-h { width: 28px; height: 6px; cursor: ns-resize; }
 .handle-arm.is-v { width: 6px; height: 28px; cursor: ew-resize; }
 .handle-arm:hover { background: var(--accent); }
+/* A shaped tile shows one solid handle per straight side instead of the box handles. */
+.tile.is-shaped .handle[data-dir] { display: none; }
+.handle-side, .handle-side:hover { background: var(--accent); box-shadow: 0 0 0 2px var(--stage); }

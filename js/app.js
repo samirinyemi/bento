@@ -1,7 +1,7 @@
 import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
 import {
   toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt, emptySpaces,
-  ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots,
+  ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots, shapeSides,
 } from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
@@ -535,7 +535,7 @@ function renderArmHandles(rec, id, sel) {
   const g = D.gap;
   const r = live.geo.rects[id];
   const k = live.scale;
-  const place = (side, at, a, b, data) => {
+  const place = (side, at, a, b, data, cls = 'handle-arm', title = 'Drag to grow this part into the empty space') => {
     const v = side === 'w' || side === 'e';
     const mid = (a + b) / 2;
     // The visible edge: the line's place, moved half a gap toward the tile side.
@@ -544,22 +544,21 @@ function renderArmHandles(rec, id, sel) {
     const x = v ? across : along;
     const y = v ? along : across;
     const h = document.createElement('span');
-    h.className = `handle handle-arm ${v ? 'is-v' : 'is-h'}`;
+    h.className = `handle ${cls} ${v ? 'is-v' : 'is-h'}`;
     h.style.left = `${(x - r.x) * k}px`;
     h.style.top = `${(y - r.y) * k}px`;
     Object.assign(h.dataset, data);
-    h.title = 'Drag to grow this part into the empty space';
+    h.title = title;
     rec.el.append(h);
   };
+  // A shaped tile: one handle on each straight side of its outline.
+  if (armsOf(D.free, id).length) {
+    for (const s of shapeSides(D.free, id)) {
+      place(s.side, s.at, s.a, s.b, { side: JSON.stringify(s) }, 'handle-arm handle-side', 'Drag to move this side');
+    }
+  }
   for (const s of armSpots(D.free, id, minFrac('v'))) {
     place(s.side, s.at, s.a, s.b, { spot: JSON.stringify(s) });
-  }
-  for (const key of armsOf(D.free, id)) {
-    const f = D.free[key];
-    const v = f.side === 'w' || f.side === 'e';
-    // On the part's free edge, which faces the same way as the side it grew from.
-    const a = v ? f.y : f.x;
-    place(f.side, armEdges(f).outer, a, a + (v ? f.h : f.w), { arm: key });
   }
 }
 
@@ -1302,6 +1301,21 @@ function onPointerDown(e) {
   const tileEl = e.target.closest('.tile');
   if (!tileEl) return select(null);
   const id = tileEl.dataset.id;
+  if (handle && handle.dataset.side) {
+    e.preventDefault();
+    const s = JSON.parse(handle.dataset.side);
+    const before = snapshot();
+    const start = cloneFree(D.free);
+    // A part's free end alone: it can be pushed back in until it goes away.
+    const [k0, side0] = s.pieces[0];
+    const lone = s.pieces.length === 1 && start[k0].side === side0 ? k0 : null;
+    resize = lone
+      ? { id, arm: lone, x: e.clientX, y: e.clientY, start, before, moved: false }
+      : { id, side: s, x: e.clientX, y: e.clientY, start, before, moved: false };
+    frame.classList.add('no-anim');
+    capture(frame, e.pointerId);
+    return;
+  }
   if (handle && (handle.dataset.spot || handle.dataset.arm)) {
     e.preventDefault();
     const before = snapshot();
@@ -1423,6 +1437,30 @@ function applyMove(e) {
       if (Math.abs(pan.oy) > 0.5) t.fy = clamp(pan.fy0 + dy / pan.oy, 0, 1);
     }
     renderFrame();
+    return;
+  }
+  if (resize && resize.side) {
+    // One straight side of a shaped tile: every piece along it moves together.
+    const { start, side: s } = resize;
+    const { w: W, h: H } = SIZES[D.size];
+    const v = s.side === 'w' || s.side === 'e';
+    const A = (v ? W : H) - D.gap;
+    let to = s.at + (v ? e.clientX - resize.x : e.clientY - resize.y) / live.scale / A;
+    const own = new Set([resize.id, ...armsOf(start, resize.id)]);
+    const sn = e.altKey ? null : snapTo(to, start, v ? 'v' : 'h', own, 4 / live.scale / A, { a: s.a, b: s.b });
+    if (sn !== null) to = sn;
+    firstMove(resize);
+    D.free = cloneFree(start);
+    let cur = start;
+    let at = null;
+    for (const [k, side] of s.pieces) {
+      if (!D.free[k]) continue;
+      at = moveEdge(D.free, cur, k, side, to, minFrac(v ? 'v' : 'h'));
+      cur = cloneFree(D.free);
+    }
+    compute();
+    renderFrame();
+    showGuides(sn !== null && at !== null && Math.abs(at - sn) < 1e-9 ? [{ dir: v ? 'v' : 'h', at }] : []);
     return;
   }
   if (resize && resize.arm) {

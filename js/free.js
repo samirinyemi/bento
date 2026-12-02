@@ -365,10 +365,10 @@ export function armSpots(F, id, min) {
 
 // The outline of a set of rectangles (pixels), as loops of corner points,
 // going clockwise on screen.
-export function outlineOf(rects) {
+export function outlineOf(rects, eps = 0.01) {
   const uniq = (vals) => {
     const out = [];
-    for (const v of vals.sort((a, b) => a - b)) if (!out.length || v - out[out.length - 1] > 0.01) out.push(v);
+    for (const v of vals.sort((a, b) => a - b)) if (!out.length || v - out[out.length - 1] > eps) out.push(v);
     return out;
   };
   const xs = uniq(rects.flatMap((r) => [r.x, r.x + r.w]));
@@ -418,4 +418,35 @@ export function outlineOf(rects) {
     }
   }
   return loops;
+}
+
+// The straight sides of a shaped tile's outline (fractions), one per side,
+// each with the pieces whose edge lies along it. Pieces lined up in a
+// straight row share one side, and so one handle.
+export function shapeSides(F, id) {
+  const keys = [id, ...armsOf(F, id)];
+  const loops = outlineOf(keys.map((k) => F[k]), 1e-6);
+  const edgeOf = (f, side) => (side === 'n' ? f.y : side === 's' ? f.y + f.h : side === 'w' ? f.x : f.x + f.w);
+  const out = [];
+  for (const pts of loops) {
+    pts.forEach((p, i) => {
+      const q = pts[(i + 1) % pts.length];
+      const flat = Math.abs(p.y - q.y) < 1e-9;
+      // Clockwise on screen: rightward is a top, downward a right side.
+      const side = flat ? (q.x > p.x ? 'n' : 's') : q.y > p.y ? 'e' : 'w';
+      const at = flat ? p.y : p.x;
+      const a = flat ? Math.min(p.x, q.x) : Math.min(p.y, q.y);
+      const b = flat ? Math.max(p.x, q.x) : Math.max(p.y, q.y);
+      const pieces = [];
+      for (const k of keys) {
+        const f = F[k];
+        if (Math.abs(edgeOf(f, side) - at) > 1e-4) continue;
+        const lo = flat ? f.x : f.y;
+        const hi = lo + (flat ? f.w : f.h);
+        if (Math.min(hi, b) - Math.max(lo, a) > 1e-6) pieces.push([k, side]);
+      }
+      if (pieces.length) out.push({ side, at, a, b, pieces });
+    });
+  }
+  return out;
 }
