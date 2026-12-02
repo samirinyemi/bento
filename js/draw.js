@@ -94,23 +94,42 @@ export function tileShape(design, geo, id) {
   const x1 = Math.max(...parts.map((r) => r.x + r.w));
   const y1 = Math.max(...parts.map((r) => r.y + r.h));
   const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  return { box, main, loops: outlineOf(parts), radius: Math.max(0, design.radius) };
+  return { box, main, loops: outlineOf(parts), radius: Math.max(0, design.radius), gap: g };
 }
 
-// Each corner rounded, outward and inward, never more than half an edge.
-function cornerRadii(pts, R) {
-  return pts.map((v, i) => {
-    const a = pts[(i - 1 + pts.length) % pts.length];
-    const b = pts[(i + 1) % pts.length];
-    return Math.min(R, Math.hypot(v.x - a.x, v.y - a.y) / 2, Math.hypot(b.x - v.x, b.y - v.y) / 2);
+// Each corner's radius. An outer corner takes the Corners setting, like every
+// tile. An inner corner wraps around a neighbour's outer corner across the
+// gap, so it takes that radius plus the gap: both curves then share a centre
+// and the gap stays even all the way round (at very small radii it eases in,
+// so a near-square grid stays near-square). Where an edge is too short for
+// both of its corners, they share it in proportion.
+function cornerRadii(pts, R, g) {
+  const n = pts.length;
+  const want = pts.map((v, i) => {
+    const a = pts[(i - 1 + n) % n];
+    const b = pts[(i + 1) % n];
+    const turn = (v.x - a.x) * (b.y - v.y) - (v.y - a.y) * (b.x - v.x);
+    return turn > 0 ? R : R + Math.min(R, g);
   });
+  const fit = pts.map(() => 1);
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const len = Math.hypot(pts[j].x - pts[i].x, pts[j].y - pts[i].y);
+    const sum = want[i] + want[j];
+    if (sum > len && sum > 0) {
+      const f = len / sum;
+      fit[i] = Math.min(fit[i], f);
+      fit[j] = Math.min(fit[j], f);
+    }
+  }
+  return want.map((w, i) => w * fit[i]);
 }
 
 export function traceShape(ctx, shape, scale) {
   ctx.beginPath();
   for (const pts of shape.loops) {
     const P = pts.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-    const rs = cornerRadii(P, shape.radius * scale);
+    const rs = cornerRadii(P, shape.radius * scale, shape.gap * scale);
     const last = P[P.length - 1];
     ctx.moveTo((last.x + P[0].x) / 2, (last.y + P[0].y) / 2);
     P.forEach((v, i) => {
@@ -127,7 +146,7 @@ export function shapePath(shape, ox, oy, k) {
   const f = (n) => Math.round(n * 100) / 100;
   for (const pts of shape.loops) {
     const P = pts.map((p) => ({ x: (p.x - ox) * k, y: (p.y - oy) * k }));
-    const rs = cornerRadii(P, shape.radius * k);
+    const rs = cornerRadii(P, shape.radius * k, shape.gap * k);
     P.forEach((v, i) => {
       const a = P[(i - 1 + P.length) % P.length];
       const b = P[(i + 1) % P.length];
