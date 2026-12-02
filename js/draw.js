@@ -75,38 +75,40 @@ export const radiusFor = (design, r) => Math.max(0, Math.min(design.radius, r.w 
 // between them, the box around them, and the outline to cut it to.
 export function tileShape(design, geo, id) {
   if (!design.free || !geo.rects[id]) return null;
-  const arms = armsOf(design.free, id).filter((k) => geo.rects[k]);
+  const arms = armsOf(design.free, id).filter((k) => design.free[k]);
   if (!arms.length) return null;
   const g = design.gap;
-  const main = geo.rects[id];
-  const parts = [main];
-  for (const k of arms) {
-    const r = geo.rects[k];
-    const side = design.free[k].side;
-    parts.push(r);
-    // A bridge across the gap, only where the part and the tile face each
-    // other, so the two read as one piece (and a part reaching past the
-    // tile's end gets no bump).
-    if (side === 'n' || side === 's') {
-      const x0 = Math.max(r.x, main.x);
-      const x1 = Math.min(r.x + r.w, main.x + main.w);
-      const y0 = side === 'n' ? r.y + r.h - 1 : main.y + main.h - 1;
-      const y1 = side === 'n' ? main.y + 1 : r.y + 1;
-      if (x1 > x0) parts.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-    } else {
-      const y0 = Math.max(r.y, main.y);
-      const y1 = Math.min(r.y + r.h, main.y + main.h);
-      const x0 = side === 'w' ? r.x + r.w - 1 : main.x + main.w - 1;
-      const x1 = side === 'w' ? main.x + 1 : r.x + 1;
-      if (y1 > y0) parts.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-    }
-  }
-  const x0 = Math.min(...parts.map((r) => r.x));
-  const y0 = Math.min(...parts.map((r) => r.y));
-  const x1 = Math.max(...parts.map((r) => r.x + r.w));
-  const y1 = Math.max(...parts.map((r) => r.y + r.h));
+  const { AW, AH } = geo;
+  // The pieces touch edge to edge on the lines between tiles, so their union
+  // has no seams. Pull that one outline in by half the gap, as every tile is.
+  const lines = [id, ...arms].map((k) => {
+    const f = design.free[k];
+    return { x: g / 2 + f.x * AW, y: g / 2 + f.y * AH, w: f.w * AW, h: f.h * AH };
+  });
+  const loops = outlineOf(lines).map((pts) => insetLoop(pts, g / 2)).filter((pts) => pts.length >= 4);
+  if (!loops.length) return null;
+  const all = loops.flat();
+  const x0 = Math.min(...all.map((p) => p.x));
+  const y0 = Math.min(...all.map((p) => p.y));
+  const x1 = Math.max(...all.map((p) => p.x));
+  const y1 = Math.max(...all.map((p) => p.y));
   const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  return { box, main, loops: outlineOf(parts), radius: Math.max(0, design.radius), gap: g };
+  return { box, main: geo.rects[id], loops, radius: Math.max(0, design.radius), gap: g };
+}
+
+// Move every edge of a clockwise outline inward by d (square corners only).
+function insetLoop(pts, d) {
+  const n = pts.length;
+  const unit = (a, b) => {
+    const l = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    return { x: (b.x - a.x) / l, y: (b.y - a.y) / l };
+  };
+  return pts.map((v, i) => {
+    const e1 = unit(pts[(i - 1 + n) % n], v);
+    const e2 = unit(v, pts[(i + 1) % n]);
+    // Inside is on the right of each edge, going clockwise on screen.
+    return { x: v.x + (-e1.y - e2.y) * d, y: v.y + (e1.x + e2.x) * d };
+  });
 }
 
 // Each corner's radius. An outer corner takes the Corners setting, like every
