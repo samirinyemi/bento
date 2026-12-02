@@ -4,6 +4,7 @@ import {
   ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots, shapeSides, moveStretch, sideStretches,
 } from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
+import { TEMPLATES, isTemplate, templateOf, templateCells, fitTemplate } from './templates.js';
 import { PRESETS as MOTIONS, ORDERS, SPEEDS, HOLD, defaultMotion, motionPlan, motionAt, countText } from './motion.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
@@ -93,13 +94,13 @@ function defaultDesign() {
   const d = {
     v: 1, size: '4:5', cols: 4, rows: 5, gap: 16, radius: 28,
     bg: { type: 'color', c1: '#1E2638', c2: '#FF6B8B', angle: 135, grain: 18 },
-    tiles: {}, order: [], preset: 'fit', auto: true, seed: 1,
+    tiles: {}, order: [], preset: 't-magazine', auto: true, seed: 1,
   };
   for (const t of [newTextTile(), newNumberTile(), newMediaTile(), newMediaTile(), newMediaTile(), newMediaTile()]) {
     d.tiles[t.id] = t;
     d.order.push(t.id);
   }
-  relayout(d, 'fit', 1);
+  relayout(d, 't-magazine', 1);
   return d;
 }
 
@@ -111,6 +112,23 @@ const MAX_H = MAX_ROWS * FINE;
 const MIN_SPAN = 2; // the smallest a tile can get, in fine steps
 
 function relayout(d, preset = d.preset, seed = d.seed) {
+  if (isTemplate(preset)) {
+    // A fixed set of cells: tiles fill them, empty cells get a new tile, and
+    // tiles beyond the cells leave the grid (their pictures stay in Your work).
+    const res = fitTemplate(templateOf(preset), d.size, d.tiles, d.order, (id) => infoFor(d.tiles[id]).aspect, (role) => {
+      const t = role === 'title' ? newTextTile() : role === 'number' ? newNumberTile() : newMediaTile();
+      d.tiles[t.id] = t;
+      return t.id;
+    }, seed);
+    for (const id of Object.keys(d.tiles)) if (!res.free[id]) delete d.tiles[id];
+    d.free = res.free;
+    d.order = res.order;
+    d.preset = preset;
+    d.seed = seed;
+    d.auto = true;
+    d.pin = null;
+    return;
+  }
   if (isRecipe(preset)) {
     // A hand-shaped starting layout: exact places, editable straight away.
     const F = buildRecipe(preset, d.size, d.tiles, d.order, infoFor, seed);
@@ -1014,41 +1032,20 @@ function scheduleLayouts() {
   layoutsTimer = setTimeout(renderLayouts, 80);
 }
 function renderLayouts() {
-  const key = `${D.size}|${D.preset}|${D.auto}|${D.order
-    .map((id) => {
-      const inf = infoFor(D.tiles[id]);
-      return inf.role + inf.aspect.toFixed(2);
-    })
-    .join(',')}`;
+  const key = `${D.size}|${D.preset}|${D.auto}`;
   if (key === layoutsKey) return;
   layoutsKey = key;
   const S = SIZES[D.size];
-  const mini = (p, frac) =>
-    D.order
-      .filter((id) => frac[id])
-      .map((id) => {
-        const f = frac[id];
-        const role = infoFor(D.tiles[id]).role;
-        const cls = role === 'title' ? 'is-text' : role === 'number' ? 'is-number' : '';
-        return `<span class="${cls}" style="left:calc(${f.x * 100}% + 1.5px);top:calc(${f.y * 100}% + 1.5px);width:calc(${f.w * 100}% - 3px);height:calc(${f.h * 100}% - 3px)"></span>`;
+  $('#layouts').innerHTML = TEMPLATES.map((tpl) => {
+    const cells = templateCells(tpl, D.size)
+      .map((c) => {
+        const cls = c.role === 'title' ? 'is-text' : c.role === 'number' ? 'is-number' : c.role === 'hero' ? 'is-hero' : '';
+        return `<span class="${cls}" style="left:calc(${c.x * 100}% + 1.5px);top:calc(${c.y * 100}% + 1.5px);width:calc(${c.w * 100}% - 3px);height:calc(${c.h * 100}% - 3px)"></span>`;
       })
       .join('');
-  const all = [...PRESETS, ...RECIPES];
-  $('#layouts').innerHTML = all
-    .map((p) => {
-      let frac;
-      if (isRecipe(p.id)) frac = buildRecipe(p.id, D.size, D.tiles, D.order, infoFor, 1);
-      else {
-        const res = autoLayout(D.size, D.tiles, D.order, infoFor, p.id, 1);
-        const spans = {};
-        for (const id of res.order) spans[id] = res.spans[id];
-        const { place: pl, usedRows } = flow(res.order, spans, res.cols);
-        frac = toFree(pl, res.cols, Math.max(res.rows, usedRows, 1));
-      }
-      const active = D.auto && D.preset === p.id;
-      return `<button type="button" class="layout-btn" data-preset="${p.id}" aria-pressed="${active}"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${mini(p, frac)}</span>${p.name}</button>`;
-    })
-    .join('');
+    const active = D.auto && D.preset === tpl.id;
+    return `<button type="button" class="layout-btn" data-preset="${tpl.id}" aria-pressed="${active}" title="${tpl.name}, ${tpl.cells.length} cells"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${cells}</span>${tpl.name}</button>`;
+  }).join('');
 }
 
 // --- Actions ---------------------------------------------------------------------
@@ -1064,13 +1061,39 @@ function select(id) {
 // A new tile re-fits the whole grid in the current layout style, so it lands
 // at a sensible size. Undo puts the grid back as it was.
 function addTile(tile) {
-  // A hand-shaped grid keeps its shape: the new tile fills the biggest empty space.
-  const space = D.free && !D.auto ? holes()[0] : null;
-  if (space) return fillSpace(space, tile);
+  // A layout keeps its shape: the new tile fills the biggest empty space, or
+  // takes half of the biggest tile.
+  if (D.free) {
+    const space = holes()[0];
+    if (space) return fillSpace(space, tile);
+    return splitBiggest(tile);
+  }
   change((d) => {
     d.tiles[tile.id] = tile;
     d.order.push(tile.id);
     relayout(d, d.preset, d.seed);
+  });
+  select(tile.id);
+}
+
+// Halve the biggest plain tile along its longer side; the new tile takes one half.
+function splitBiggest(tile) {
+  const { w: W, h: H } = SIZES[D.size];
+  const shaped = new Set(Object.keys(D.free).filter((k) => k.includes('~')).map((k) => k.split('~')[0]));
+  const big = D.order
+    .filter((id) => D.free[id] && !shaped.has(id))
+    .sort((a, b) => D.free[b].w * W * D.free[b].h * H - D.free[a].w * W * D.free[a].h * H)[0];
+  if (!big) return;
+  change((d) => {
+    const f = d.free[big];
+    const across = f.w * W >= f.h * H;
+    const half = across ? { x: f.x + f.w / 2, y: f.y, w: f.w / 2, h: f.h } : { x: f.x, y: f.y + f.h / 2, w: f.w, h: f.h / 2 };
+    if (across) f.w /= 2;
+    else f.h /= 2;
+    d.tiles[tile.id] = tile;
+    d.order.push(tile.id);
+    d.free[tile.id] = half;
+    d.auto = false;
   });
   select(tile.id);
 }
@@ -1100,7 +1123,7 @@ function removeTile(id) {
       for (const k of armsOf(d.free, id)) delete d.free[k];
     }
     d.order = d.order.filter((x) => x !== id);
-    if (d.auto && d.order.length) relayout(d);
+    if (d.auto && d.order.length && !d.free) relayout(d);
   });
   if (selected === id) select(null);
 }
@@ -1185,7 +1208,7 @@ function placeMedia(ids, targetId) {
     }
     // A hand-shaped grid keeps its shape: new pictures fill its empty spaces,
     // and any more wait in Your work, ready to drag onto a tile.
-    if (d.free && !d.auto) {
+    if (d.free) {
       for (const space of emptySpaces(d.free, minFrac('v'), minFrac('h'))) {
         if (!q.length) break;
         const t = newMediaTile();
@@ -1276,7 +1299,7 @@ async function removeMedia(mid) {
   imageCache.delete(mid);
   change((d) => {
     for (const id of d.order) if (d.tiles[id].media === mid) d.tiles[id].media = null;
-    if (d.auto) relayout(d);
+    if (d.auto && !d.free) relayout(d);
   });
   setTimeout(() => url && URL.revokeObjectURL(url), 1000);
   delBlob(mid).catch(() => {});

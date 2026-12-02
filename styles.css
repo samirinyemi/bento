@@ -201,6 +201,7 @@ h2 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 .layout-btn[aria-pressed="true"] .mini { outline-color: var(--accent); }
 .layout-btn:active .mini { transform: scale(0.97); }
 .mini span { position: absolute; border-radius: 2px; background: var(--line-2); }
+.mini span.is-hero { background: color-mix(in srgb, var(--muted) 55%, var(--line-2)); }
 .mini span.is-text { background: var(--muted); }
 .mini span.is-number { background: var(--accent); }
 
