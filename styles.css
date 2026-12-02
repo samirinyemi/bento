@@ -489,3 +489,7 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 }
 .trim input[type="range"].trim-in::-moz-range-thumb { pointer-events: auto; width: 12px; height: 48px; border-radius: 4px; background: var(--accent); cursor: ew-resize; border: 0; }
 .trim input[type="range"].trim-in:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--text); outline-offset: 1px; }
+/* Video length: five choices, so the label sits above them. */
+.menu-head-stack { flex-direction: column; align-items: stretch; gap: 6px; }
+.menu-head-stack .seg { width: 100%; }
+.seg-length button { padding: 0 4px; font-size: 12px; }

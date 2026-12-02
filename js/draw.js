@@ -496,7 +496,8 @@ export function videoMime(big = false) {
 }
 
 // Plays every video from the start and records the design in real time.
-export async function renderVideo(design, place, rows, sources, makeVideo, onProgress, signal, scale = 1) {
+// `length` (seconds) fixes the video's length; leave it out for automatic.
+export async function renderVideo(design, place, rows, sources, makeVideo, onProgress, signal, scale = 1, length = null) {
   await fontsReady();
   const mime = videoMime(scale > 1);
   if (!mime) throw new Error('This browser cannot record video. Try Chrome or Safari.');
@@ -547,7 +548,7 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
     c.b = c.trim ? Math.max(c.a + 0.5, Math.min(c.trim.b, dur)) : Math.min(dur, 30);
   }
   const videoLen = clips.length ? Math.max(...clips.map((c) => c.b - c.a)) || 5 : 0;
-  const duration = Math.min(30, Math.max(videoLen, motionLen) || 5);
+  const duration = length ? Math.min(30, length) : Math.min(30, Math.max(videoLen, motionLen) || 5);
   for (const c of clips) {
     c.v.currentTime = c.a;
     c.v.loop = true;

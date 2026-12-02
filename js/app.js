@@ -4,7 +4,7 @@ import {
   ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots, shapeSides, moveStretch, sideStretches,
 } from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
-import { PRESETS as MOTIONS, ORDERS, SPEEDS, defaultMotion, motionPlan, motionAt, countText } from './motion.js';
+import { PRESETS as MOTIONS, ORDERS, SPEEDS, HOLD, defaultMotion, motionPlan, motionAt, countText } from './motion.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
 import {
@@ -55,6 +55,8 @@ let drag = null;
 let resize = null;
 let quality = localStorage.getItem('bento:quality') === 'hd' ? 'hd' : '4k'; // export size
 const exportScale = () => (quality === '4k' ? 2 : 1);
+// The exported video's length: 'auto', or a fixed number of seconds.
+let videoLength = ['6', '10', '15', '30'].includes(localStorage.getItem('bento:length')) ? localStorage.getItem('bento:length') : 'auto';
 let pan = null; // dragging a picture inside its tile
 let divider = null; // sliding the line between tiles
 let adjust = null; // the tile whose picture is being moved
@@ -272,6 +274,26 @@ function render({ panels = true } = {}) {
   icons();
 }
 
+// How long the exported video will be, in seconds. Automatic: long enough
+// for the animation and its hold, and for the longest trimmed clip.
+function autoLength() {
+  let len = 0;
+  if (live.geo) {
+    const plan = motionPlan(D, live.geo.rects, live.geo.W, live.geo.H);
+    if (plan.on) len = (plan.total * (plan.loop ? 2 : 1) + HOLD) / 1000;
+  }
+  for (const id of D.order) {
+    const t = D.tiles[id];
+    const m = t && t.kind === 'media' && mediaById(t.media);
+    if (m && m.type === 'video' && urls.has(m.id)) {
+      const tr = trimOf(t, m);
+      len = Math.max(len, tr.b - tr.a);
+    }
+  }
+  return Math.min(MAX_CLIP, len || 5);
+}
+const exportLength = () => (videoLength === 'auto' ? Math.round(autoLength() * 10) / 10 : Number(videoLength));
+
 function hasVideoTile() {
   return D.order.some((id) => {
     const t = D.tiles[id];
@@ -299,10 +321,11 @@ function renderTop() {
   $('#sizePx').textContent = `${s.w * k} × ${s.h * k} px`;
   $('#pngSize').textContent = `PNG, ${s.w * k} × ${s.h * k}`;
   for (const b of document.querySelectorAll('#qualitySeg button')) b.setAttribute('aria-checked', String(b.dataset.quality === quality));
+  for (const b of document.querySelectorAll('#lengthSeg button')) b.setAttribute('aria-checked', String(b.dataset.length === videoLength));
   const vid = hasVideoTile() || hasMotion();
   const mime = videoMime(k > 1);
   const fmt = mime && mime.startsWith('video/mp4') ? 'MP4' : 'WebM';
-  $('#videoSize').textContent = vid ? `${fmt}, ${s.w * k} × ${s.h * k}` : 'Add a video, or choose an animation';
+  $('#videoSize').textContent = vid ? `${fmt}, ${s.w * k} × ${s.h * k}, ${exportLength()} seconds` : 'Add a video, or choose an animation';
   $('#exportVideo').setAttribute('aria-disabled', String(!vid));
 }
 
@@ -1403,7 +1426,7 @@ async function exportVideo() {
     const sources = await exportSources();
     const out = await renderVideo(JSON.parse(snapshot()), live.place, live.rows, sources, makeVideo, (p) => {
       $('#progressBar').style.width = `${Math.round(p * 100)}%`;
-    }, ctrl.signal, exportScale());
+    }, ctrl.signal, exportScale(), videoLength === 'auto' ? null : Number(videoLength));
     if (!out) return;
     await deliver(out.blob, fileName(out.ext), 'video', out.ext === 'mp4' ? 'Video saved' : 'Video saved as WebM, because this browser cannot make MP4');
   } catch (e) {
@@ -2033,6 +2056,13 @@ function wire() {
   });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.export-wrap')) closeMenu();
+  });
+  $('#lengthSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-length]');
+    if (!b) return;
+    videoLength = b.dataset.length;
+    localStorage.setItem('bento:length', videoLength);
+    renderTop();
   });
   $('#qualitySeg').addEventListener('click', (e) => {
     const b = e.target.closest('[data-quality]');
