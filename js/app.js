@@ -1,5 +1,5 @@
 import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
-import { toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt } from './free.js';
+import { toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt, emptySpaces } from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
@@ -345,6 +345,29 @@ function renderFrame() {
       rec.el.remove();
       tileEls.delete(id);
     }
+  }
+  renderHoles(scale);
+}
+
+// A dashed space with a plus wherever tiles have been pulled apart.
+const PLUS = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+function renderHoles(scale) {
+  const frame = $('#frame');
+  for (const el of frame.querySelectorAll('.hole')) el.remove();
+  if (drag && drag.moving) return;
+  const { AW, AH } = live.geo;
+  const g = D.gap;
+  for (const f of holes()) {
+    const x = g + f.x * AW;
+    const y = g + f.y * AH;
+    const w = Math.max(1, f.w * AW - g);
+    const h = Math.max(1, f.h * AH - g);
+    const el = document.createElement('div');
+    el.className = 'hole';
+    el.style.cssText = `left:${x * scale}px;top:${y * scale}px;width:${w * scale}px;height:${h * scale}px;border-radius:${radiusFor(D, { w, h }) * scale}px`;
+    el.dataset.space = JSON.stringify(f);
+    el.innerHTML = `<button type="button" class="hole-add" aria-label="Add a tile to this empty space">${PLUS}</button>`;
+    frame.append(el);
   }
 }
 
@@ -693,10 +716,29 @@ function select(id) {
 // A new tile re-fits the whole grid in the current layout style, so it lands
 // at a sensible size. Undo puts the grid back as it was.
 function addTile(tile) {
+  // A hand-shaped grid keeps its shape: the new tile fills the biggest empty space.
+  const space = D.free && !D.auto ? holes()[0] : null;
+  if (space) return fillSpace(space, tile);
   change((d) => {
     d.tiles[tile.id] = tile;
     d.order.push(tile.id);
     relayout(d, d.preset, d.seed);
+  });
+  select(tile.id);
+}
+
+// Empty spaces in a hand-shaped grid, big enough for a tile.
+function holes() {
+  if (!D.free) return [];
+  return emptySpaces(D.free, minFrac('v'), minFrac('h'));
+}
+
+function fillSpace(space, tile = newMediaTile()) {
+  change((d) => {
+    d.tiles[tile.id] = tile;
+    d.order.push(tile.id);
+    d.free[tile.id] = { x: space.x, y: space.y, w: space.w, h: space.h };
+    d.auto = false;
   });
   select(tile.id);
 }
@@ -1152,7 +1194,7 @@ function showGuides(list) {
 
 function onPointerDown(e) {
   if (e.button !== 0 || drag || resize || pan || divider) return;
-  if (e.target.closest('.add')) return;
+  if (e.target.closest('.add, .hole-add')) return;
   const frame = $('#frame');
   const handle = e.target.closest('.handle');
   const line = !handle && adjust === null ? lineAt(e.clientX, e.clientY) : null;
@@ -1539,6 +1581,8 @@ function wire() {
     $('#addBtn').setAttribute('aria-expanded', String(!menu.hidden));
   });
   document.addEventListener('click', (e) => {
+    const space = e.target.closest('.hole-add');
+    if (space) return fillSpace(JSON.parse(space.parentElement.dataset.space));
     const make = e.target.closest('[data-new]');
     if (make) {
       closeAddMenu();

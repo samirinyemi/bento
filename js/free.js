@@ -179,6 +179,52 @@ export function snapTo(value, F, dir, skip, tol, near) {
   return best ? best.at : null;
 }
 
+// Empty spaces left between tiles, as rectangles (fractions), biggest first.
+// Spaces smaller than minW across or minH down are left out.
+export function emptySpaces(F, minW, minH) {
+  const uniq = (vals) => {
+    const out = [];
+    for (const v of vals.sort((a, b) => a - b)) if (!out.length || v - out[out.length - 1] > 1e-4) out.push(v);
+    return out;
+  };
+  const tiles = Object.values(F);
+  const xs = uniq([0, 1, ...tiles.flatMap((f) => [f.x, f.x + f.w])].map((v) => Math.min(1, Math.max(0, v))));
+  const ys = uniq([0, 1, ...tiles.flatMap((f) => [f.y, f.y + f.h])].map((v) => Math.min(1, Math.max(0, v))));
+  const nx = xs.length - 1;
+  const ny = ys.length - 1;
+  const free = [];
+  for (let j = 0; j < ny; j++) {
+    const row = [];
+    const cy = (ys[j] + ys[j + 1]) / 2;
+    for (let i = 0; i < nx; i++) {
+      const cx = (xs[i] + xs[i + 1]) / 2;
+      row.push(!tiles.some((f) => cx > f.x && cx < f.x + f.w && cy > f.y && cy < f.y + f.h));
+    }
+    free.push(row);
+  }
+  const used = free.map((r) => r.map(() => false));
+  const open = (i, j) => free[j][i] && !used[j][i];
+  const out = [];
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      if (!open(i, j)) continue;
+      let i2 = i;
+      while (i2 + 1 < nx && open(i2 + 1, j)) i2++;
+      let j2 = j;
+      while (j2 + 1 < ny) {
+        let ok = true;
+        for (let k = i; k <= i2; k++) if (!open(k, j2 + 1)) ok = false;
+        if (!ok) break;
+        j2++;
+      }
+      for (let b = j; b <= j2; b++) for (let k = i; k <= i2; k++) used[b][k] = true;
+      const r = { x: xs[i], y: ys[j], w: xs[i2 + 1] - xs[i], h: ys[j2 + 1] - ys[j] };
+      if (r.w >= minW && r.h >= minH) out.push(r);
+    }
+  }
+  return out.sort((a, b) => b.w * b.h - a.w * a.h);
+}
+
 // Which tile is under a point (fractions).
 export function tileAt(F, x, y, skip) {
   for (const id in F) {
