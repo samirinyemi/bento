@@ -243,6 +243,8 @@ export function tileAt(F, x, y, skip) {
 export const isArm = (key) => key.includes('~');
 export const ownerOf = (key) => key.split('~')[0];
 export const armsOf = (F, id) => Object.keys(F).filter((k) => k.startsWith(`${id}~`));
+// The piece an arm grows from: the tile itself, or another of its arms.
+export const parentOf = (F, key) => (F[key] && F[key].parent) || ownerOf(key);
 
 export function newArmKey(F, id) {
   let n = 0;
@@ -264,12 +266,18 @@ export function armEdges(f) {
 // as wide as the whole side becomes part of the tile; one with no size left,
 // or no longer touching, goes away.
 export function tidyArms(F) {
+  for (let pass = 0; pass < 4; pass++) if (!tidyOnce(F)) break;
+}
+
+function tidyOnce(F) {
+  let changed = false;
   for (const k of Object.keys(F)) {
-    if (!isArm(k)) continue;
+    if (!isArm(k) || !F[k]) continue;
     const a = F[k];
-    const m = F[ownerOf(k)];
+    const m = F[parentOf(F, k)];
     if (!m) {
       delete F[k];
+      changed = true;
       continue;
     }
     const v = a.side === 'n' || a.side === 's';
@@ -289,6 +297,7 @@ export function tidyArms(F) {
     const touch = Math.min(a[p] + a[s], m[p] + m[s]) - Math.max(a[p], m[p]);
     if (a.w < 1e-3 || a.h < 1e-3 || touch < 1e-3) {
       delete F[k];
+      changed = true;
       continue;
     }
     // Reaching past the tile's end only where nothing else is.
@@ -308,9 +317,13 @@ export function tidyArms(F) {
       else if (a.side === 's') m.h += a.h;
       else if (a.side === 'w') m.w += m.x - a.x, (m.x = a.x);
       else m.w += a.w;
+      // Its own arms now grow from the piece it joined.
+      for (const c of Object.keys(F)) if (F[c].parent === k) F[c].parent = a.parent;
       delete F[k];
+      changed = true;
     }
   }
+  return changed;
 }
 
 // Swap two tiles' places, shapes and all.
@@ -321,8 +334,18 @@ export function swapPlaces(F, a, b) {
   const armsA = armsOf(F, a).map((k) => [k, F[k]]);
   const armsB = armsOf(F, b).map((k) => [k, F[k]]);
   for (const [k] of [...armsA, ...armsB]) delete F[k];
-  for (const [, f] of armsA) F[newArmKey(F, b)] = f;
-  for (const [, f] of armsB) F[newArmKey(F, a)] = f;
+  const rename = new Map([[a, b], [b, a]]);
+  for (const [k, f] of armsA) {
+    const nk = newArmKey(F, b);
+    F[nk] = f;
+    rename.set(k, nk);
+  }
+  for (const [k, f] of armsB) {
+    const nk = newArmKey(F, a);
+    F[nk] = f;
+    rename.set(k, nk);
+  }
+  for (const [, f] of [...armsA, ...armsB]) if (f.parent) f.parent = rename.get(f.parent) || f.parent;
 }
 
 // Where a tile can grow an arm: the parts of a side that face empty space,
@@ -466,9 +489,10 @@ export function shapeSides(F, id) {
 // Outward, the stretch grows a new part. Inward, the stretch is split off the
 // tile as its own part and pushed in. Returns the new places, or null when the
 // shape cannot be split that way (the whole side moves instead).
-export function moveStretch(start, id, s, to, min) {
+export function moveStretch(start, piece, s, to, min) {
   const F = cloneFree(start);
-  const m = start[id];
+  const id = ownerOf(piece);
+  const m = start[piece];
   const side = s.side;
   const v = side === 'w' || side === 'e';
   const lo = v ? m.y : m.x;
@@ -480,9 +504,11 @@ export function moveStretch(start, id, s, to, min) {
     F[key] = v
       ? { x: s.at, y: s.a, w: 0, h: s.b - s.a, side }
       : { x: s.a, y: s.at, w: s.b - s.a, h: 0, side };
+    if (piece !== id) F[key].parent = piece;
     moveEdge(F, cloneFree(F), key, side, to, min);
     return F;
   }
+  if (piece !== id) return null; // pulling part of an arm in: the whole side moves
   const atStart = Math.abs(s.a - lo) < 1e-6;
   const atEnd = Math.abs(s.b - hi) < 1e-6;
   if (atStart === atEnd) return null; // a stretch in the middle, or the whole side
@@ -496,6 +522,7 @@ export function moveStretch(start, id, s, to, min) {
     : { x: s.a, y: m.y, w: s.b - s.a, h: m.h, side: stripSide };
   // Every other part must still sit on the new main part.
   for (const k of armsOf(start, id)) {
+    if (parentOf(start, k) !== id) continue;
     const f = start[k];
     const inner = armEdges(f).inner;
     const edge = f.side === 'n' ? main.y : f.side === 's' ? main.y + main.h : f.side === 'w' ? main.x : main.x + main.w;

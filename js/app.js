@@ -532,13 +532,15 @@ function decorate(rec, id, i, t) {
 
 // A handle on only part of the tile's own side (other parts of the shape
 // cover the rest of it).
+// Returns the piece whose side it is, or null.
 function isStretch(F, id, s) {
-  if (s.pieces.length !== 1 || s.pieces[0][0] !== id) return false;
-  const m = F[id];
+  if (s.pieces.length !== 1) return null;
+  const key = s.pieces[0][0];
+  const m = F[key];
   const v = s.side === 'w' || s.side === 'e';
   const lo = v ? m.y : m.x;
   const hi = lo + (v ? m.h : m.w);
-  return s.a > lo + 1e-6 || s.b < hi - 1e-6;
+  return s.a > lo + 1e-6 || s.b < hi - 1e-6 ? key : null;
 }
 
 // Hollow handles for growing part of a side into empty space (an L shape),
@@ -1435,10 +1437,11 @@ function onPointerDown(e) {
     const start = cloneFree(D.free);
     // A part's free end alone: it can be pushed back in until it goes away.
     const [k0, side0] = s.pieces[0];
-    const lone = s.pieces.length === 1 && start[k0].side === side0 ? k0 : null;
+    const stretch = isStretch(start, id, s);
+    const lone = !stretch && s.pieces.length === 1 && start[k0].side === side0 ? k0 : null;
     resize = lone
       ? { id, arm: lone, x: e.clientX, y: e.clientY, start, before, moved: false }
-      : { id, side: s, stretch: isStretch(start, id, s), x: e.clientX, y: e.clientY, start, before, moved: false };
+      : { id, side: s, stretch, x: e.clientX, y: e.clientY, start, before, moved: false };
     frame.classList.add('no-anim');
     capture(frame, e.pointerId);
     return;
@@ -1579,7 +1582,7 @@ function applyMove(e) {
     firstMove(resize);
     const min = minFrac(v ? 'v' : 'h');
     // Part of a side: only that stretch moves, when the shape allows it.
-    const stretch = resize.stretch ? moveStretch(start, resize.id, s, to, min) : null;
+    const stretch = resize.stretch ? moveStretch(start, resize.stretch, s, to, min) : null;
     D.free = stretch || cloneFree(start);
     let at = stretch ? to : null;
     let cur = start;
