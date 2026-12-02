@@ -34,6 +34,17 @@ let D; // the design: everything undo and redo cover
 let media = []; // your work: [{ id, type, name, w, h, dur }]
 const urls = new Map();
 const imageCache = new Map();
+// The longest an exported video can be, and so the longest a trim can be.
+const MAX_CLIP = 30;
+// The part of a video a tile plays, in seconds.
+function trimOf(t, m) {
+  const dur = (m && m.dur) || 0;
+  if (!dur) return { a: 0, b: 0, dur: 0 };
+  const a = clamp(t.trim ? t.trim.a : 0, 0, Math.max(0, dur - 0.5));
+  const b = clamp(t.trim ? t.trim.b : Math.min(dur, MAX_CLIP), Math.min(dur, a + 0.5), Math.min(dur, a + MAX_CLIP));
+  return { a, b, dur };
+}
+const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const tileEls = new Map();
 let selected = null;
 let undoStack = [];
@@ -450,6 +461,7 @@ function fillTile(rec, t, r, scale, textOff = null, count = null) {
     if (t.kind === 'media') {
       if (m && m.type === 'video') {
         const v = document.createElement('video');
+        fixLength(v);
         v.src = url;
         v.muted = true;
         v.loop = true;
@@ -479,6 +491,12 @@ function fillTile(rec, t, r, scale, textOff = null, count = null) {
   }
   if (t.kind === 'media') {
     inner.style.background = t.empty || '#2A344A';
+    const vid = (unclipped ? spill : inner).querySelector('video');
+    if (vid && m) {
+      const tr = trimOf(t, m);
+      vid.dataset.a = tr.a;
+      vid.dataset.b = tr.b;
+    }
     const media = (unclipped ? spill : inner).querySelector('img, video');
     const b = media && m && mediaBox(m.w, m.h, r.w * scale, r.h * scale, t);
     if (b) {
@@ -573,6 +591,69 @@ function renderArmHandles(rec, id, sel) {
     const title = s.faces === null ? 'Drag to grow into the empty space, or pull in' : 'Drag to move this side';
     place(s.side, s.at, s.a, s.b, { side: JSON.stringify(s) }, 'handle-arm handle-side', title);
   }
+}
+
+// --- Video trim ---------------------------------------------------------------------
+
+// A row of frames from a clip, for the trim strip. Made once per clip.
+const strips = new Map();
+const stripJobs = new Set();
+async function makeStrip(mid) {
+  if (strips.has(mid) || stripJobs.has(mid)) return;
+  const m = mediaById(mid);
+  if (!m || !m.dur || !urls.has(mid)) return;
+  stripJobs.add(mid);
+  const v = makeVideo(mid);
+  try {
+    await new Promise((res, rej) => {
+      const ready = () => v.readyState >= 2 && Number.isFinite(v.duration) && res();
+      v.addEventListener('loadeddata', ready);
+      v.addEventListener('durationchange', ready);
+      v.addEventListener('seeked', ready);
+      v.addEventListener('error', rej, { once: true });
+      setTimeout(res, 6000);
+    });
+    const n = 8;
+    const h = 56;
+    const w = Math.max(1, Math.round((h * m.w) / m.h));
+    const c = document.createElement('canvas');
+    c.width = w * n;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    for (let i = 0; i < n; i++) {
+      v.currentTime = Math.min(m.dur - 0.05, ((i + 0.5) / n) * m.dur);
+      await new Promise((res) => {
+        v.addEventListener('seeked', res, { once: true });
+        setTimeout(res, 1500);
+      });
+      ctx.drawImage(v, i * w, 0, w, h);
+    }
+    strips.set(mid, c.toDataURL('image/jpeg', 0.7));
+    for (const el of document.querySelectorAll(`.trim-strip[data-strip="${mid}"]`)) el.style.backgroundImage = `url(${strips.get(mid)})`;
+  } catch {
+    // No strip: the trim still works on its own.
+  } finally {
+    stripJobs.delete(mid);
+    v.removeAttribute('src');
+    v.load();
+    v.remove();
+  }
+}
+
+// Each tile's video loops only its trimmed part.
+function watchTrims() {
+  for (const v of document.querySelectorAll('#frame video[data-b]')) {
+    if (v.dataset.hold) continue;
+    const a = Number(v.dataset.a);
+    const b = Number(v.dataset.b);
+    if (!(b > a)) continue;
+    if (!Number.isFinite(v.duration)) continue; // still finding its length
+    if (v.currentTime < a - 0.25 || v.currentTime >= b) {
+      v.currentTime = a;
+      if (v.paused) v.play().catch(() => {});
+    }
+  }
+  requestAnimationFrame(watchTrims);
 }
 
 // --- Motion ------------------------------------------------------------------------
@@ -760,6 +841,20 @@ function renderTilePanel() {
       ? `<div class="current-media"><div class="thumb">${thumbInner(cur)}</div><span class="current-name">${esc(cur.name)}</span><button type="button" class="btn btn-soft" data-add><i data-lucide="replace"></i>Replace</button></div>`
       : '<button type="button" class="btn btn-soft btn-block" data-add><i data-lucide="image-plus"></i>Add a picture or video</button>';
     if (media.length) html += `<p class="hint">Or click a picture in Your work to put it here.</p>`;
+    if (cur && cur.type === 'video' && cur.dur) {
+      const tr = trimOf(t, cur);
+      const pa = (tr.a / tr.dur) * 100;
+      const pb = (tr.b / tr.dur) * 100;
+      html += `<div class="field-label trim-label">Trim <span id="trimOut">${fmtTime(tr.a)} to ${fmtTime(tr.b)} · ${Math.round((tr.b - tr.a) * 10) / 10}s</span></div>
+        <div class="trim" style="--a:${pa}%;--b:${pb}%">
+          <div class="trim-strip" data-strip="${cur.id}"${strips.has(cur.id) ? ` style="background-image:url(${strips.get(cur.id)})"` : ''}></div>
+          <div class="trim-shade trim-shade-a"></div><div class="trim-shade trim-shade-b"></div><div class="trim-sel"></div>
+          <input type="range" class="trim-in" data-trim-end="a" min="0" max="${tr.dur}" step="0.1" value="${tr.a}" aria-label="Start of the clip" />
+          <input type="range" class="trim-in" data-trim-end="b" min="0" max="${tr.dur}" step="0.1" value="${tr.b}" aria-label="End of the clip" />
+        </div>
+        <p class="hint">This tile plays only this part, on a loop, in the editor and in the video. Up to ${MAX_CLIP} seconds.</p>`;
+      if (!strips.has(cur.id)) makeStrip(cur.id);
+    }
     if (urlFor(t)) {
       const z = Math.round((t.zoom || 1) * 100);
       const fit = t.fit === 'fit' ? 'fit' : 'fill';
@@ -807,7 +902,35 @@ function renderTilePanel() {
     <div class="field-row"><span>Height</span>${stepperHTML('h', px.h, 'Shorter', 'Taller')}</div>
     <div class="row-actions"><button type="button" class="btn btn-danger" data-remove-tile><i data-lucide="trash-2"></i>Remove tile</button></div>`;
   sec.innerHTML = html;
-  sec.querySelectorAll('input[type=range]').forEach(fillRange);
+  sec.querySelectorAll('input[type=range]:not(.trim-in)').forEach(fillRange);
+}
+
+// Dragging a trim handle: the tile shows that exact frame.
+function onTrimInput(input, t) {
+  const m = mediaById(t.media);
+  if (!m || !m.dur) return;
+  const box = input.closest('.trim');
+  const ins = box.querySelectorAll('.trim-in');
+  let a = Number(ins[0].value);
+  let b = Number(ins[1].value);
+  const moving = input.dataset.trimEnd;
+  if (moving === 'a') a = clamp(a, Math.max(0, b - MAX_CLIP), b - 0.5);
+  else b = clamp(b, a + 0.5, Math.min(m.dur, a + MAX_CLIP));
+  ins[0].value = a;
+  ins[1].value = b;
+  t.trim = { a: Math.round(a * 10) / 10, b: Math.round(b * 10) / 10 };
+  box.style.setProperty('--a', `${(a / m.dur) * 100}%`);
+  box.style.setProperty('--b', `${(b / m.dur) * 100}%`);
+  $('#trimOut').textContent = `${fmtTime(a)} to ${fmtTime(b)} · ${Math.round((b - a) * 10) / 10}s`;
+  persist();
+  const vid = document.querySelector(`#frame .tile[data-id="${selected}"] video`);
+  if (vid) {
+    vid.dataset.hold = '1';
+    vid.dataset.a = a;
+    vid.dataset.b = b;
+    vid.pause();
+    vid.currentTime = moving === 'a' ? a : b;
+  }
 }
 
 function fillRange(input) {
@@ -1016,6 +1139,7 @@ function shuffle() {
 
 function placeMedia(ids, targetId) {
   let kept = 0;
+  const placed = new Map(); // media id -> the tile it went into
   change((d) => {
     const q = ids.slice();
     const target = targetId && d.tiles[targetId];
@@ -1023,6 +1147,8 @@ function placeMedia(ids, targetId) {
       if (target.kind !== 'media') Object.assign(target, { kind: 'media', zoom: 1, empty: '#2A344A' });
       target.media = q.shift();
       target.zoom = 1;
+      fitClip(target);
+      placed.set(target.media, targetId);
     }
     for (const id of d.order) {
       const t = d.tiles[id];
@@ -1030,6 +1156,8 @@ function placeMedia(ids, targetId) {
       if (t.kind === 'media' && !urlFor(t)) {
         t.media = q.shift();
         t.zoom = 1;
+        fitClip(t);
+        placed.set(t.media, id);
       }
     }
     // A hand-shaped grid keeps its shape: new pictures fill its empty spaces,
@@ -1039,6 +1167,8 @@ function placeMedia(ids, targetId) {
         if (!q.length) break;
         const t = newMediaTile();
         t.media = q.shift();
+        fitClip(t);
+        placed.set(t.media, t.id);
         d.tiles[t.id] = t;
         d.order.push(t.id);
         d.free[t.id] = { x: space.x, y: space.y, w: space.w, h: space.h };
@@ -1049,12 +1179,30 @@ function placeMedia(ids, targetId) {
     while (q.length) {
       const t = newMediaTile();
       t.media = q.shift();
+      fitClip(t);
+      placed.set(t.media, t.id);
       d.tiles[t.id] = t;
       d.order.push(t.id);
     }
     if (d.auto) relayout(d);
   });
-  if (kept) toast(`${kept === 1 ? 'One picture is' : `${kept} pictures are`} waiting in Your work. Drag onto a tile, or add a tile with the plus.`);
+  // One video added: select its tile, so its trim is right there.
+  const vids = ids.filter((mid) => mediaById(mid)?.type === 'video' && placed.has(mid));
+  if (ids.length === 1 && vids.length === 1) {
+    select(placed.get(vids[0]));
+    const m = mediaById(vids[0]);
+    if (m.dur > MAX_CLIP) toast(`Trimmed to the first ${MAX_CLIP} seconds. Change it under Trim in the Tile panel.`);
+  } else if (vids.some((mid) => mediaById(mid).dur > MAX_CLIP)) {
+    toast(`Long videos play their first ${MAX_CLIP} seconds. Select a tile to trim it.`);
+  }
+  if (kept) toast(`${kept === 1 ? 'One is' : `${kept} are`} waiting in Your work. Drag onto a tile, or add a tile with the plus.`);
+}
+
+// A new clip in a tile starts from the beginning, at most MAX_CLIP long.
+function fitClip(t) {
+  const m = mediaById(t.media);
+  if (m && m.type === 'video' && m.dur > MAX_CLIP) t.trim = { a: 0, b: MAX_CLIP };
+  else delete t.trim;
 }
 
 async function storeMedia(rec) {
@@ -1137,8 +1285,29 @@ function imageEl(mid) {
   return img;
 }
 
+// Some recordings (WebM made in a browser, some screen recorders) do not
+// store their length, and the browser cannot jump around in them until it
+// has found it. Jump past the end once, so it does, then come back.
+function fixLength(v) {
+  v.addEventListener(
+    'loadedmetadata',
+    () => {
+      if (Number.isFinite(v.duration)) return;
+      const back = () => {
+        if (!Number.isFinite(v.duration)) return;
+        v.removeEventListener('durationchange', back);
+        v.currentTime = 0;
+      };
+      v.addEventListener('durationchange', back);
+      v.currentTime = 1e7;
+    },
+    { once: true }
+  );
+}
+
 function makeVideo(mid) {
   const v = document.createElement('video');
+  fixLength(v);
   v.src = urls.get(mid);
   v.muted = true;
   v.playsInline = true;
@@ -1990,6 +2159,7 @@ function wire() {
     if (!t) return;
     beginGesture();
     const v = e.target.value;
+    if (e.target.classList.contains('trim-in')) return onTrimInput(e.target, t);
     if (e.target.id === 'tileText') t.text = v;
     else if (e.target.id === 'tileNum') t.num = v;
     else if (e.target.id === 'tileLabel') t.label = v;
@@ -2009,6 +2179,17 @@ function wire() {
     render({ panels: false });
   });
   tileSec.addEventListener('change', (e) => {
+    if (e.target.classList.contains('trim-in')) {
+      // Let go: the tile plays its new part again, from its start.
+      const vid = selected && document.querySelector(`#frame .tile[data-id="${selected}"] video`);
+      if (vid) {
+        delete vid.dataset.hold;
+        vid.currentTime = Number(vid.dataset.a) || 0;
+        vid.play().catch(() => {});
+      }
+      endGesture();
+      return;
+    }
     if (e.target.matches('[data-tile-motion]')) {
       const v = e.target.value;
       return change((d) => {
@@ -2219,6 +2400,7 @@ async function init() {
   }
   await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
   render();
+  requestAnimationFrame(watchTrims);
   firstPaint = false;
   setTimeout(() => document.querySelectorAll('.tile.settle').forEach((t) => t.classList.remove('settle')), 2000);
 }

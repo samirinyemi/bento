@@ -370,7 +370,8 @@ export function drawDesign(ctx, design, place, rows, scale, sources, time = null
     else roundRect(ctx, r.x, r.y, r.w, r.h, radiusFor(design, r0) * scale);
     ctx.clip();
     if (t.kind === 'media') {
-      const src = t.media ? sources.get(t.media) : null;
+      // A tile's own copy of a video (its own trim), else the shared one.
+      const src = t.media ? sources.get(`tile:${id}`) || sources.get(t.media) : null;
       ctx.fillStyle = t.empty || '#2A344A';
       ctx.fillRect(r.x, r.y, r.w, r.h);
       if (src) {
@@ -507,24 +508,31 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
 
   const geo = design.free ? freeGeometry(design) : geometry(design, place, rows);
   const plan = motionPlan(design, geo.rects, geo.W, geo.H);
-  const ids = [...new Set(design.order.map((id) => design.tiles[id]).filter((t) => t && t.kind === 'media' && t.media).map((t) => t.media))];
+  // Every video tile gets its own copy, so each can play its own trimmed part.
   const local = new Map(sources);
   const videos = [];
-  for (const mid of ids) {
-    const src = sources.get(mid);
-    if (src && src.tagName === 'VIDEO') {
-      const v = makeVideo(mid);
-      local.set(mid, v);
-      videos.push(v);
-    }
+  const clips = [];
+  for (const id of design.order) {
+    const t = design.tiles[id];
+    if (!t || t.kind !== 'media' || !t.media) continue;
+    const src = sources.get(t.media);
+    if (!src || src.tagName !== 'VIDEO') continue;
+    const v = makeVideo(t.media);
+    local.set(`tile:${id}`, v);
+    videos.push(v);
+    clips.push({ v, trim: t.trim || null });
   }
   if (!videos.length && !plan.on) throw new Error('Add a video to a tile, or choose an animation, first.');
   await Promise.all(
     videos.map(
       (v) =>
         new Promise((res) => {
-          if (v.readyState >= 2) return res();
-          v.addEventListener('loadeddata', res, { once: true });
+          // Ready, and its length known (some recordings take a moment).
+          const ready = () => v.readyState >= 2 && Number.isFinite(v.duration) && res();
+          ready();
+          v.addEventListener('loadeddata', ready);
+          v.addEventListener('durationchange', ready);
+          v.addEventListener('seeked', ready);
           v.addEventListener('error', res, { once: true });
           setTimeout(res, 6000);
         })
@@ -533,11 +541,16 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
   // Long enough for the videos, and for the animation in (and out, if it
   // loops) with the finished grid held in between.
   const motionLen = plan.on ? (plan.total * (plan.loop ? 2 : 1) + HOLD) / 1000 : 0;
-  const videoLen = videos.length ? Math.max(...videos.map((v) => v.duration || 0)) || 5 : 0;
+  for (const c of clips) {
+    const dur = Number.isFinite(c.v.duration) ? c.v.duration : 30;
+    c.a = c.trim ? Math.max(0, Math.min(c.trim.a, dur)) : 0;
+    c.b = c.trim ? Math.max(c.a + 0.5, Math.min(c.trim.b, dur)) : Math.min(dur, 30);
+  }
+  const videoLen = clips.length ? Math.max(...clips.map((c) => c.b - c.a)) || 5 : 0;
   const duration = Math.min(30, Math.max(videoLen, motionLen) || 5);
-  for (const v of videos) {
-    v.currentTime = 0;
-    v.loop = true;
+  for (const c of clips) {
+    c.v.currentTime = c.a;
+    c.v.loop = true;
   }
   await Promise.all(videos.map((v) => v.play().catch(() => {})));
 
@@ -566,6 +579,8 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
     const tick = () => {
       if (hiddenMidway) return;
       const t = (performance.now() - t0) / 1000;
+      // Each clip loops its own trimmed part.
+      for (const c of clips) if (c.v.currentTime >= c.b || c.v.currentTime < c.a - 0.25) c.v.currentTime = c.a;
       drawDesign(ctx, design, place, rows, scale, local, t * 1000, lengthMs);
       onProgress(Math.min(1, t / duration));
       if (signal.aborted || failed || t >= duration) {

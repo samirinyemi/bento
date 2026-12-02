@@ -1,7 +1,8 @@
 // Reading dropped files, and drawing the sample set in the browser.
 
 const MAX_EDGE = 3200;
-const MAX_VIDEO_SECONDS = 120;
+// Longer clips are fine: each tile plays only the part you trim it to.
+const MAX_VIDEO_SECONDS = 600;
 
 function loadImageFromBlob(blob) {
   return new Promise((resolve, reject) => {
@@ -27,12 +28,26 @@ function videoMeta(blob) {
     v.preload = 'metadata';
     v.muted = true;
     v.playsInline = true;
+    let finished = false;
     const done = (ok) => {
-      const meta = { w: v.videoWidth, h: v.videoHeight, dur: v.duration };
+      if (finished) return;
+      finished = true;
+      const meta = { w: v.videoWidth, h: v.videoHeight, dur: Number.isFinite(v.duration) ? v.duration : 0 };
       URL.revokeObjectURL(url);
       ok ? resolve(meta) : reject(new Error('unreadable'));
     };
-    v.onloadedmetadata = () => done(v.videoWidth > 0);
+    v.onloadedmetadata = () => {
+      if (Number.isFinite(v.duration)) return done(v.videoWidth > 0);
+      // Some recordings (WebM made in a browser, some screen recorders) do not
+      // store their length. Jumping far past the end makes the browser find it.
+      v.ondurationchange = () => {
+        if (Number.isFinite(v.duration)) {
+          v.ondurationchange = null;
+          done(v.videoWidth > 0);
+        }
+      };
+      v.currentTime = 1e7;
+    };
     v.onerror = () => done(false);
     setTimeout(() => done(v.videoWidth > 0), 8000);
     v.src = url;
@@ -49,7 +64,7 @@ export async function readFile(file) {
     } catch {
       throw new Error(`${name} could not be played in this browser. Try an MP4.`);
     }
-    if (meta.dur > MAX_VIDEO_SECONDS) throw new Error(`${name} is longer than 2 minutes. Trim it first.`);
+    if (meta.dur > MAX_VIDEO_SECONDS) throw new Error(`${name} is longer than 10 minutes. Use a shorter clip.`);
     return { type: 'video', blob: file, w: meta.w, h: meta.h, dur: meta.dur, name };
   }
   if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|heic)$/i.test(name)) {

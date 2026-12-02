@@ -469,3 +469,23 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 }
 /* A hand-shaped grid: side handles follow what each side faces (see free.js). */
 .frame.is-free .handle-n, .frame.is-free .handle-e, .frame.is-free .handle-s, .frame.is-free .handle-w { display: none; }
+
+/* Trim: a strip of frames, the kept part outlined, two handles. */
+.trim-label { display: flex; justify-content: space-between; align-items: baseline; }
+.trim-label span { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 500; }
+.trim { position: relative; height: 48px; border-radius: 8px; overflow: hidden; background: var(--page); }
+.trim-strip { position: absolute; inset: 0; background-size: auto 100%; background-repeat: repeat-x; background-position: left center; }
+.trim-shade { position: absolute; top: 0; bottom: 0; background: rgba(11, 16, 25, 0.62); pointer-events: none; }
+.trim-shade-a { left: 0; width: var(--a); }
+.trim-shade-b { left: var(--b); right: 0; }
+.trim-sel { position: absolute; top: 0; bottom: 0; left: var(--a); width: calc(var(--b) - var(--a)); box-shadow: inset 0 0 0 2px var(--accent); border-radius: 6px; pointer-events: none; }
+.trim input[type="range"].trim-in { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; pointer-events: none; background: transparent; }
+.trim input[type="range"].trim-in::-webkit-slider-runnable-track { height: 48px; background: transparent; }
+.trim input[type="range"].trim-in::-moz-range-track { height: 48px; background: transparent; }
+.trim input[type="range"].trim-in::-moz-range-progress { background: transparent; }
+.trim input[type="range"].trim-in::-webkit-slider-thumb {
+  pointer-events: auto; width: 12px; height: 48px; margin-top: 0; border-radius: 4px; background: var(--accent); cursor: ew-resize;
+  box-shadow: 0 0 0 2px var(--stage);
+}
+.trim input[type="range"].trim-in::-moz-range-thumb { pointer-events: auto; width: 12px; height: 48px; border-radius: 4px; background: var(--accent); cursor: ew-resize; border: 0; }
+.trim input[type="range"].trim-in:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--text); outline-offset: 1px; }
