@@ -100,7 +100,10 @@
             </div>
           </div>
         </div>
-        <button class="btn btn-raised btn-shuffle" id="shuffleBtn"><i data-lucide="shuffle"></i><span>Shuffle</span></button>
+        <div class="center-tools">
+          <button class="btn btn-raised btn-shuffle" id="shuffleBtn"><i data-lucide="shuffle"></i><span>Shuffle</span></button>
+          <button class="btn btn-raised btn-play-tool" id="playBtn" aria-disabled="true"><i data-lucide="play"></i><span>Play</span></button>
+        </div>
         <div class="status" id="status" aria-live="polite"></div>
       </div>
     </main>
@@ -119,6 +122,7 @@
         <div class="field-row" id="bgColors"></div>
         <label class="slider" id="grainRow"><span>Grain</span><input type="range" min="0" max="60" step="1" id="grainIn" /><output id="grainOut"></output></label>
       </section>
+      <section class="section" id="secMotion" data-tab="style"></section>
     </aside>
 
     <nav class="tabbar card" id="tabbar" aria-label="Panels">

@@ -3,6 +3,7 @@
 
 import { SIZES } from './layout.js';
 import { armsOf, outlineOf } from './free.js';
+import { motionPlan, motionAt, playhead, countText, HOLD } from './motion.js';
 
 export const FONT_STACK = 'Onest, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
 export const fontStr = (weight, size) => `${weight} ${size}px ${FONT_STACK}`;
@@ -327,21 +328,31 @@ export function mediaBox(sw, sh, w, h, t) {
 }
 
 // sources: Map mediaId -> HTMLImageElement | HTMLVideoElement
-export function drawDesign(ctx, design, place, rows, scale, sources) {
+// `time` (ms) draws the grid partway through its animation; leave it out for
+// the finished grid. `length` is the whole video's length, for looping.
+export function drawDesign(ctx, design, place, rows, scale, sources, time = null, length = Infinity) {
   const geo = design.free ? freeGeometry(design) : geometry(design, place, rows);
   const W = geo.W * scale;
   const H = geo.H * scale;
   drawBackground(ctx, design.bg, W, H, scale);
+  const plan = time === null ? null : motionPlan(design, geo.rects, geo.W, geo.H);
+  const at = plan ? playhead(plan, time, length) : 0;
   const spill = [];
   for (const id of design.order) {
     const t = design.tiles[id];
     const main = geo.rects[id];
     if (!t || !main) continue;
+    const st = plan ? motionAt(plan.tiles[id], at, t.kind) : null;
+    if (st && st.alpha <= 0) continue;
     const shape = tileShape(design, geo, id);
     // A shaped tile's picture fills the box around all its pieces.
     const r0 = shape && t.kind === 'media' ? shape.box : main;
     const r = { x: r0.x * scale, y: r0.y * scale, w: r0.w * scale, h: r0.h * scale };
+    const box = shape ? shape.box : main;
+    const alpha = st ? st.alpha : 1;
     ctx.save();
+    if (st) applyMotion(ctx, st, box, scale);
+    ctx.globalAlpha = alpha;
     if (shape) traceShape(ctx, shape, scale);
     else roundRect(ctx, r.x, r.y, r.w, r.h, radiusFor(design, r0) * scale);
     ctx.clip();
@@ -353,7 +364,7 @@ export function drawDesign(ctx, design, place, rows, scale, sources) {
         const sw = src.videoWidth || src.naturalWidth;
         const sh = src.videoHeight || src.naturalHeight;
         const b = mediaBox(sw, sh, r.w, r.h, t);
-        if (b && t.clip === false) spill.push({ src, x: r.x + b.x, y: r.y + b.y, w: b.w, h: b.h });
+        if (b && t.clip === false) spill.push({ src, x: r.x + b.x, y: r.y + b.y, w: b.w, h: b.h, st, box });
         else if (b) ctx.drawImage(src, r.x + b.x, r.y + b.y, b.w, b.h);
       }
     } else {
@@ -362,18 +373,45 @@ export function drawDesign(ctx, design, place, rows, scale, sources) {
       else ctx.fillRect(r.x, r.y, r.w, r.h);
       const ink = textColorFor(t.color);
       ctx.textBaseline = 'middle';
-      for (const line of textLines(t, r0.w, r0.h)) {
+      const lines = textLines(t, r0.w, r0.h);
+      // Count up: the number changes, its size and place do not.
+      if (st && st.count !== undefined && t.kind === 'number' && lines[0]) lines[0] = { ...lines[0], text: countText(lines[0].text, st.count) };
+      for (const line of lines) {
         ctx.font = fontStr(line.weight, line.size * scale);
         ctx.fillStyle = ink;
-        ctx.globalAlpha = line.soft ? 0.78 : 1;
+        ctx.globalAlpha = alpha * (line.soft ? 0.78 : 1);
         ctx.fillText(line.text, r.x + line.x * scale, r.y + (line.y + (line.size * line.lh) / 2) * scale);
       }
-      ctx.globalAlpha = 1;
     }
     ctx.restore();
   }
   // Unclipped pictures go on top of every tile, uncut.
-  for (const p of spill) ctx.drawImage(p.src, p.x, p.y, p.w, p.h);
+  for (const p of spill) {
+    ctx.save();
+    if (p.st) {
+      applyMotion(ctx, { ...p.st, reveal: undefined }, p.box, scale);
+      ctx.globalAlpha = p.st.alpha;
+    }
+    ctx.drawImage(p.src, p.x, p.y, p.w, p.h);
+    ctx.restore();
+  }
+}
+
+// Move, grow and reveal one tile as its animation says.
+function applyMotion(ctx, st, box, scale) {
+  ctx.translate((st.dx || 0) * scale, (st.dy || 0) * scale);
+  if (st.scale !== undefined) {
+    const cx = (box.x + box.w / 2) * scale;
+    const cy = (box.y + box.h / 2) * scale;
+    ctx.translate(cx, cy);
+    ctx.scale(st.scale, st.scale);
+    ctx.translate(-cx, -cy);
+  }
+  if (st.reveal !== undefined) {
+    ctx.beginPath();
+    ctx.rect(box.x * scale, box.y * scale, box.w * scale * st.reveal, box.h * scale);
+    ctx.clip();
+  }
 }
 
 // --- Saving files ------------------------------------------------------------
@@ -454,6 +492,8 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
   canvas.height = h * scale;
   const ctx = canvas.getContext('2d');
 
+  const geo = design.free ? freeGeometry(design) : geometry(design, place, rows);
+  const plan = motionPlan(design, geo.rects, geo.W, geo.H);
   const ids = [...new Set(design.order.map((id) => design.tiles[id]).filter((t) => t && t.kind === 'media' && t.media).map((t) => t.media))];
   const local = new Map(sources);
   const videos = [];
@@ -465,7 +505,7 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
       videos.push(v);
     }
   }
-  if (!videos.length) throw new Error('Add a video to a tile first.');
+  if (!videos.length && !plan.on) throw new Error('Add a video to a tile, or choose an animation, first.');
   await Promise.all(
     videos.map(
       (v) =>
@@ -477,7 +517,11 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
         })
     )
   );
-  const duration = Math.min(30, Math.max(...videos.map((v) => v.duration || 0)) || 5);
+  // Long enough for the videos, and for the animation in (and out, if it
+  // loops) with the finished grid held in between.
+  const motionLen = plan.on ? (plan.total * (plan.loop ? 2 : 1) + HOLD) / 1000 : 0;
+  const videoLen = videos.length ? Math.max(...videos.map((v) => v.duration || 0)) || 5 : 0;
+  const duration = Math.min(30, Math.max(videoLen, motionLen) || 5);
   for (const v of videos) {
     v.currentTime = 0;
     v.loop = true;
@@ -492,7 +536,8 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
   rec.onerror = () => (failed = true);
   const stopped = new Promise((res) => (rec.onstop = res));
 
-  drawDesign(ctx, design, place, rows, scale, local);
+  const lengthMs = duration * 1000;
+  drawDesign(ctx, design, place, rows, scale, local, 0, lengthMs);
   rec.start(250);
   const t0 = performance.now();
   let hiddenMidway = false;
@@ -508,7 +553,7 @@ export async function renderVideo(design, place, rows, sources, makeVideo, onPro
     const tick = () => {
       if (hiddenMidway) return;
       const t = (performance.now() - t0) / 1000;
-      drawDesign(ctx, design, place, rows, scale, local);
+      drawDesign(ctx, design, place, rows, scale, local, t * 1000, lengthMs);
       onProgress(Math.min(1, t / duration));
       if (signal.aborted || failed || t >= duration) {
         document.removeEventListener('visibilitychange', onHide);

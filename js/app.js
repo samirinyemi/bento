@@ -4,6 +4,7 @@ import {
   ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots, shapeSides,
 } from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
+import { PRESETS as MOTIONS, ORDERS, SPEEDS, defaultMotion, motionPlan, motionAt, countText } from './motion.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
 import {
@@ -254,6 +255,7 @@ function render({ panels = true } = {}) {
     renderTilePanel();
     renderGridPanel();
     renderBgPanel();
+    renderMotionPanel();
     scheduleLayouts();
   }
   icons();
@@ -286,10 +288,10 @@ function renderTop() {
   $('#sizePx').textContent = `${s.w * k} × ${s.h * k} px`;
   $('#pngSize').textContent = `PNG, ${s.w * k} × ${s.h * k}`;
   for (const b of document.querySelectorAll('#qualitySeg button')) b.setAttribute('aria-checked', String(b.dataset.quality === quality));
-  const vid = hasVideoTile();
+  const vid = hasVideoTile() || hasMotion();
   const mime = videoMime(k > 1);
   const fmt = mime && mime.startsWith('video/mp4') ? 'MP4' : 'WebM';
-  $('#videoSize').textContent = vid ? `${fmt}, ${s.w * k} × ${s.h * k}` : 'Add a video to a tile first';
+  $('#videoSize').textContent = vid ? `${fmt}, ${s.w * k} × ${s.h * k}` : 'Add a video, or choose an animation';
   $('#exportVideo').setAttribute('aria-disabled', String(!vid));
 }
 
@@ -433,7 +435,7 @@ function shapeTile(rec, shape, r, scale, rad) {
   rec.ring.firstChild.setAttribute('d', d);
 }
 
-function fillTile(rec, t, r, scale, textOff = null) {
+function fillTile(rec, t, r, scale, textOff = null, count = null) {
   const url = urlFor(t);
   const m = url && mediaById(t.media);
   const unclipped = t.kind === 'media' && t.clip === false;
@@ -492,7 +494,9 @@ function fillTile(rec, t, r, scale, textOff = null) {
     const ink = textColorFor(t.color);
     const ox = textOff ? textOff.x : 0;
     const oy = textOff ? textOff.y : 0;
-    box.innerHTML = textLines(t, r.w, r.h)
+    const lines = textLines(t, r.w, r.h);
+    if (count !== null && t.kind === 'number' && lines[0]) lines[0] = { ...lines[0], text: countText(lines[0].text, count) };
+    box.innerHTML = lines
       .map(
         (l) =>
           `<div class="text" style="left:${(l.x + ox) * scale}px;top:${(l.y + oy) * scale}px;font-weight:${l.weight};font-size:${l.size * scale}px;line-height:${l.lh};color:${ink};opacity:${l.soft ? 0.78 : 1}">${esc(l.text) || '&nbsp;'}</div>`
@@ -559,6 +563,96 @@ function renderArmHandles(rec, id, sel) {
   for (const s of armSpots(D.free, id, minFrac('v'))) {
     place(s.side, s.at, s.a, s.b, { spot: JSON.stringify(s) });
   }
+}
+
+// --- Motion ------------------------------------------------------------------------
+
+const motionOf = () => ({ ...defaultMotion(), ...(D.motion || {}) });
+
+function hasMotion() {
+  return !!live.geo && motionPlan(D, live.geo.rects, live.geo.W, live.geo.H).on;
+}
+
+function renderMotionPanel() {
+  const m = motionOf();
+  const on = hasMotion();
+  const seg = (attr, list, cur, label) =>
+    `<div class="seg" role="radiogroup" aria-label="${label}">${list
+      .map(([k, l]) => `<button type="button" role="radio" ${attr}="${k}" aria-checked="${cur === k}">${l}</button>`)
+      .join('')}</div>`;
+  let html = `<div class="section-head"><h2>Motion</h2><button type="button" class="btn btn-soft btn-play" data-play${on ? '' : ' aria-disabled="true"'}><i data-lucide="${playing ? 'square' : 'play'}"></i>${playing ? 'Stop' : 'Play'}</button></div>
+    <div class="field-label">How tiles come in</div>
+    <div class="motion-grid" role="radiogroup" aria-label="How tiles come in">${MOTIONS.map(
+      ([k, l]) => `<button type="button" role="radio" data-motion-preset="${k}" aria-checked="${m.preset === k}">${l}</button>`
+    ).join('')}</div>`;
+  if (on) {
+    html += `<div class="field-label">Order</div>${seg('data-motion-order', ORDERS, m.order, 'Order')}
+      <div class="field-label">Speed</div>${seg('data-motion-speed', Object.entries(SPEEDS).map(([k, v]) => [k, v.label]), m.speed, 'Speed')}
+      <div class="field-row"><span>Loop the video</span>${seg('data-motion-loop', [['off', 'Off'], ['on', 'On']], m.loop ? 'on' : 'off', 'Loop the video')}</div>
+      <p class="hint">Exported videos play this, then hold the finished grid. Pictures show the finished grid. Each tile can have its own in the Tile panel.</p>`;
+  } else html += `<p class="hint">Pick how tiles come in, then export a video. A tile can also have its own in the Tile panel.</p>`;
+  $('#secMotion').innerHTML = html;
+  const pb = $('#playBtn');
+  if (pb) {
+    pb.setAttribute('aria-disabled', String(!on));
+    pb.innerHTML = `<i data-lucide="${playing ? 'square' : 'play'}"></i><span>${playing ? 'Stop' : 'Play'}</span>`;
+  }
+}
+
+// Preview on the canvas: the same timing and looks as the video.
+let playing = null;
+function playMotion() {
+  if (playing) return stopMotion();
+  compute();
+  const plan = motionPlan(D, live.geo.rects, live.geo.W, live.geo.H);
+  if (!plan.on) return toast('Choose how tiles come in, under Motion.');
+  const frame = $('#frame');
+  frame.classList.add('is-playing', 'no-anim');
+  const t0 = performance.now();
+  playing = { raf: 0 };
+  renderMotionPanel();
+  icons();
+  const k = live.scale;
+  const step = () => {
+    const time = performance.now() - t0;
+    for (const id of D.order) {
+      const rec = tileEls.get(id);
+      const t = D.tiles[id];
+      if (!rec || !t) continue;
+      const st = motionAt(plan.tiles[id], time, t.kind);
+      const el = rec.el;
+      el.style.opacity = st ? String(st.alpha) : '';
+      const moves = [];
+      if (st && (st.dx || st.dy)) moves.push(`translate(${(st.dx || 0) * k}px, ${(st.dy || 0) * k}px)`);
+      if (st && st.scale !== undefined) moves.push(`scale(${st.scale})`);
+      el.style.transform = moves.join(' ');
+      const wipe = st && st.reveal !== undefined ? `linear-gradient(to right, #000 ${st.reveal * 100}%, transparent ${st.reveal * 100}%)` : '';
+      rec.inner.style.maskImage = wipe;
+      rec.inner.style.webkitMaskImage = wipe;
+      if (t.kind === 'number' && plan.tiles[id] && plan.tiles[id].preset === 'count') {
+        const shape = tileShape(D, live.geo, id);
+        const r = live.geo.rects[id];
+        fillTile(rec, t, r, k, shape ? { x: r.x - shape.box.x, y: r.y - shape.box.y } : null, st && st.count !== undefined ? st.count : 1);
+      }
+    }
+    if (time > plan.total + 60) return stopMotion();
+    playing.raf = requestAnimationFrame(step);
+  };
+  playing.raf = requestAnimationFrame(step);
+}
+
+function stopMotion() {
+  if (!playing) return;
+  cancelAnimationFrame(playing.raf);
+  playing = null;
+  for (const rec of tileEls.values()) {
+    rec.el.style.opacity = '';
+    rec.el.style.transform = '';
+    rec.inner.style.maskImage = '';
+    rec.inner.style.webkitMaskImage = '';
+  }
+  $('#frame').classList.remove('is-playing', 'no-anim');
+  render();
 }
 
 function renderToolbar() {
@@ -692,6 +786,12 @@ function renderTilePanel() {
     html += `<div class="field-label">Tile colour</div>${swatchesHTML(TILE_COLORS, t.color, 'data-tile-color')}
       <div class="field-row"><span>Custom</span>${colorFieldHTML('tileColorIn', t.color, 'Custom tile colour')}</div>`;
   }
+  const gridPreset = MOTIONS.find(([k]) => k === motionOf().preset)[1];
+  html += `<label class="field-label" for="tileMotion">Animation</label>
+    <select id="tileMotion" class="text-in" data-tile-motion>
+      <option value="">Same as the grid (${gridPreset})</option>
+      ${MOTIONS.map(([k, l]) => `<option value="${k}"${t.motion === k ? ' selected' : ''}>${l}</option>`).join('')}
+    </select>`;
   const px = pxOf(selected);
   html += `<div class="field-row"><span>Width</span>${stepperHTML('w', px.w, 'Narrower', 'Wider')}</div>
     <div class="field-row"><span>Height</span>${stepperHTML('h', px.h, 'Shorter', 'Taller')}</div>
@@ -1113,7 +1213,7 @@ async function exportPicture() {
 }
 
 async function exportVideo() {
-  if (!hasVideoTile()) return toast('Add a video to a tile first.');
+  if (!hasVideoTile() && !hasMotion()) return toast('Add a video to a tile, or choose an animation in Motion.');
   closeMenu();
   const ctrl = new AbortController();
   openProgress('Making your video', 'It records in real time, so it takes as long as the video. Keep this tab open.', () => {
@@ -1145,7 +1245,7 @@ function closeMenu() {
 
 // --- Phone sheet -------------------------------------------------------------------
 
-const TAB_SECTIONS = { work: ['secWork'], layouts: ['secLayouts'], tile: ['secTile'], style: ['secGrid', 'secBg'] };
+const TAB_SECTIONS = { work: ['secWork'], layouts: ['secLayouts'], tile: ['secTile'], style: ['secGrid', 'secBg', 'secMotion'] };
 const homes = new Map();
 let openTab = null;
 
@@ -1299,6 +1399,7 @@ function showGuides(list) {
 }
 
 function onPointerDown(e) {
+  if (playing) stopMotion();
   if (e.button !== 0 || drag || resize || pan || divider) return;
   if (e.target.closest('.add, .hole-add')) return;
   const frame = $('#frame');
@@ -1780,6 +1881,25 @@ function wire() {
     if (!e.target.closest('.add-wrap')) closeAddMenu();
   });
   $('#shuffleBtn').addEventListener('click', shuffle);
+  $('#playBtn').addEventListener('click', playMotion);
+  $('#secMotion').addEventListener('click', (e) => {
+    if (e.target.closest('[data-play]')) return playMotion();
+    const pre = e.target.closest('[data-motion-preset]');
+    const ord = e.target.closest('[data-motion-order]');
+    const spd = e.target.closest('[data-motion-speed]');
+    const loop = e.target.closest('[data-motion-loop]');
+    if (!pre && !ord && !spd && !loop) return;
+    if (playing) stopMotion();
+    change((d) => {
+      d.motion = { ...defaultMotion(), ...(d.motion || {}) };
+      if (pre) d.motion.preset = pre.dataset.motionPreset;
+      if (ord) d.motion.order = ord.dataset.motionOrder;
+      if (spd) d.motion.speed = spd.dataset.motionSpeed;
+      if (loop) d.motion.loop = loop.dataset.motionLoop === 'on';
+    });
+    // Show the new choice straight away.
+    if (pre && pre.dataset.motionPreset !== 'none') playMotion();
+  });
 
   // Tile panel (rebuilt often, so listen on the section)
   const tileSec = $('#secTile');
@@ -1873,6 +1993,13 @@ function wire() {
     render({ panels: false });
   });
   tileSec.addEventListener('change', (e) => {
+    if (e.target.matches('[data-tile-motion]')) {
+      const v = e.target.value;
+      return change((d) => {
+        if (v) d.tiles[selected].motion = v;
+        else delete d.tiles[selected].motion;
+      });
+    }
     if (e.target.matches('input[type=range], input[type=color]')) endGesture();
   });
 
