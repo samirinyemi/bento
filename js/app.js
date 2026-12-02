@@ -12,7 +12,6 @@ import {
 } from './draw.js';
 
 const $ = (sel) => document.querySelector(sel);
-const MAX_MEDIA = 8;
 const uid = () => Math.random().toString(36).slice(2, 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -590,9 +589,8 @@ let workKey = '';
 function renderWork() {
   const used = new Set(D.order.map((id) => D.tiles[id]).filter((t) => t && t.kind === 'media' && t.media).map((t) => t.media));
   const key = media.map((m) => m.id + (used.has(m.id) ? '1' : '0')).join(',');
-  $('#workCount').textContent = media.length ? `${media.length} of ${MAX_MEDIA}` : '';
+  $('#workCount').textContent = media.length ? String(media.length) : '';
   $('#workHint').hidden = media.length > 0;
-  $('#sampleBtn').hidden = media.length >= MAX_MEDIA;
   if (key === workKey) return;
   workKey = key;
   $('#workGrid').innerHTML = media
@@ -644,7 +642,7 @@ function renderTilePanel() {
     html += media.length
       ? `<div class="media-pick">${media
           .map((m) => `<button type="button" class="thumb" data-pick="${m.id}" aria-pressed="${t.media === m.id}" aria-label="Use ${esc(m.name)}">${thumbInner(m)}</button>`)
-          .join('')}${media.length < MAX_MEDIA ? '<button type="button" class="thumb add-thumb" data-add aria-label="Add a picture or video"><i data-lucide="plus"></i></button>' : ''}</div>`
+          .join('')}<button type="button" class="thumb add-thumb" data-add aria-label="Add a picture or video"><i data-lucide="plus"></i></button></div>`
       : '<button type="button" class="btn btn-soft btn-block" data-add><i data-lucide="image-plus"></i>Add a picture or video</button>';
     if (urlFor(t)) {
       const z = Math.round((t.zoom || 1) * 100);
@@ -895,6 +893,7 @@ function shuffle() {
 }
 
 function placeMedia(ids, targetId) {
+  let kept = 0;
   change((d) => {
     const q = ids.slice();
     const target = targetId && d.tiles[targetId];
@@ -911,6 +910,20 @@ function placeMedia(ids, targetId) {
         t.zoom = 1;
       }
     }
+    // A hand-shaped grid keeps its shape: new pictures fill its empty spaces,
+    // and any more wait in Your work, ready to drag onto a tile.
+    if (d.free && !d.auto) {
+      for (const space of emptySpaces(d.free, minFrac('v'), minFrac('h'))) {
+        if (!q.length) break;
+        const t = newMediaTile();
+        t.media = q.shift();
+        d.tiles[t.id] = t;
+        d.order.push(t.id);
+        d.free[t.id] = { x: space.x, y: space.y, w: space.w, h: space.h };
+      }
+      kept = q.length;
+      return;
+    }
     while (q.length) {
       const t = newMediaTile();
       t.media = q.shift();
@@ -919,6 +932,7 @@ function placeMedia(ids, targetId) {
     }
     if (d.auto) relayout(d);
   });
+  if (kept) toast(`${kept === 1 ? 'One picture is' : `${kept} pictures are`} waiting in Your work. Drag onto a tile, or add a tile with the plus.`);
 }
 
 async function storeMedia(rec) {
@@ -937,31 +951,23 @@ async function storeMedia(rec) {
 async function addFiles(fileList, targetId = null) {
   const files = [...fileList];
   if (!files.length) return;
-  const room = MAX_MEDIA - media.length;
-  if (room <= 0) {
-    toast('Bento holds 8 pieces. Remove one to add another.');
-    return;
-  }
   const errors = [];
   const added = [];
-  for (const f of files.slice(0, room)) {
+  for (const f of files) {
     try {
       added.push(await storeMedia(await readFile(f)));
     } catch (e) {
       errors.push(e.message);
     }
   }
-  if (files.length > room) errors.push(`Only ${room} more fit. Bento holds 8 pieces.`);
   if (added.length) placeMedia(added.map((m) => m.id), targetId);
   if (errors.length) toast(errors[0]);
 }
 
 async function addSamples() {
-  const room = MAX_MEDIA - media.length;
-  if (room <= 0) return toast('Bento holds 8 pieces. Remove one to add another.');
   const btn = $('#sampleBtn');
   btn.disabled = true;
-  const recs = await makeSamples(Math.min(6, room));
+  const recs = await makeSamples(6);
   const added = [];
   for (const r of recs) added.push(await storeMedia(r));
   btn.disabled = false;
