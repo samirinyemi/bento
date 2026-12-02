@@ -1,7 +1,7 @@
 import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
 import {
   toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt, emptySpaces,
-  ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots, shapeSides,
+  ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots, shapeSides, moveStretch, sideStretches,
 } from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
 import { PRESETS as MOTIONS, ORDERS, SPEEDS, defaultMotion, motionPlan, motionAt, countText } from './motion.js';
@@ -304,6 +304,7 @@ function renderFrame() {
   const sh = Math.max(40, stage.clientHeight - pad * 2);
   const scale = Math.min(sw / W, sh / H);
   live.scale = scale;
+  frame.classList.toggle('is-free', !!D.free);
   frame.style.width = `${W * scale}px`;
   frame.style.height = `${H * scale}px`;
 
@@ -529,6 +530,17 @@ function decorate(rec, id, i, t) {
   if (sel) rec.deco.querySelector('.tag').textContent = adjusting ? 'Drag to move the picture' : `Tile ${i + 1} · ${kindName(t)} · ${px.w} × ${px.h}`;
 }
 
+// A handle on only part of the tile's own side (other parts of the shape
+// cover the rest of it).
+function isStretch(F, id, s) {
+  if (s.pieces.length !== 1 || s.pieces[0][0] !== id) return false;
+  const m = F[id];
+  const v = s.side === 'w' || s.side === 'e';
+  const lo = v ? m.y : m.x;
+  const hi = lo + (v ? m.h : m.w);
+  return s.a > lo + 1e-6 || s.b < hi - 1e-6;
+}
+
 // Hollow handles for growing part of a side into empty space (an L shape),
 // and for the free edge of each part already grown.
 function renderArmHandles(rec, id, sel) {
@@ -554,14 +566,10 @@ function renderArmHandles(rec, id, sel) {
     h.title = title;
     rec.el.append(h);
   };
-  // A shaped tile: one handle on each straight side of its outline.
-  if (armsOf(D.free, id).length) {
-    for (const s of shapeSides(D.free, id)) {
-      place(s.side, s.at, s.a, s.b, { side: JSON.stringify(s) }, 'handle-arm handle-side', 'Drag to move this side');
-    }
-  }
-  for (const s of armSpots(D.free, id, minFrac('v'))) {
-    place(s.side, s.at, s.a, s.b, { spot: JSON.stringify(s) });
+  // One handle per side, or per stretch where a side faces different things.
+  for (const s of sideStretches(D.free, id, minFrac('v'))) {
+    const title = s.faces === null ? 'Drag to grow into the empty space, or pull in' : 'Drag to move this side';
+    place(s.side, s.at, s.a, s.b, { side: JSON.stringify(s) }, 'handle-arm handle-side', title);
   }
 }
 
@@ -1430,7 +1438,7 @@ function onPointerDown(e) {
     const lone = s.pieces.length === 1 && start[k0].side === side0 ? k0 : null;
     resize = lone
       ? { id, arm: lone, x: e.clientX, y: e.clientY, start, before, moved: false }
-      : { id, side: s, x: e.clientX, y: e.clientY, start, before, moved: false };
+      : { id, side: s, stretch: isStretch(start, id, s), x: e.clientX, y: e.clientY, start, before, moved: false };
     frame.classList.add('no-anim');
     capture(frame, e.pointerId);
     return;
@@ -1569,13 +1577,18 @@ function applyMove(e) {
     const sn = e.altKey ? null : snapTo(to, start, v ? 'v' : 'h', own, 4 / live.scale / A, { a: s.a, b: s.b });
     if (sn !== null) to = sn;
     firstMove(resize);
-    D.free = cloneFree(start);
+    const min = minFrac(v ? 'v' : 'h');
+    // Part of a side: only that stretch moves, when the shape allows it.
+    const stretch = resize.stretch ? moveStretch(start, resize.id, s, to, min) : null;
+    D.free = stretch || cloneFree(start);
+    let at = stretch ? to : null;
     let cur = start;
-    let at = null;
-    for (const [k, side] of s.pieces) {
-      if (!D.free[k]) continue;
-      at = moveEdge(D.free, cur, k, side, to, minFrac(v ? 'v' : 'h'));
-      cur = cloneFree(D.free);
+    if (!stretch) {
+      for (const [k, side] of s.pieces) {
+        if (!D.free[k]) continue;
+        at = moveEdge(D.free, cur, k, side, to, min);
+        cur = cloneFree(D.free);
+      }
     }
     compute();
     renderFrame();

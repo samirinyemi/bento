@@ -259,8 +259,10 @@ export function armEdges(f) {
 }
 
 // Keep every arm attached to its tile: its inner edge stays on the tile's
-// side and it never reaches past the tile's ends. An arm as wide as the whole
-// side becomes part of the tile; one with no size left goes away.
+// side, and it keeps touching the tile along that side (it may reach past the
+// tile's ends, as long as it does not run into another tile). An arm exactly
+// as wide as the whole side becomes part of the tile; one with no size left,
+// or no longer touching, goes away.
 export function tidyArms(F) {
   for (const k of Object.keys(F)) {
     if (!isArm(k)) continue;
@@ -284,14 +286,22 @@ export function tidyArms(F) {
     }
     const p = v ? 'x' : 'y';
     const s = v ? 'w' : 'h';
-    const lo = Math.max(a[p], m[p]);
-    const hi = Math.min(a[p] + a[s], m[p] + m[s]);
-    a[p] = lo;
-    a[s] = hi - lo;
-    if (a.w < 1e-3 || a.h < 1e-3) {
+    const touch = Math.min(a[p] + a[s], m[p] + m[s]) - Math.max(a[p], m[p]);
+    if (a.w < 1e-3 || a.h < 1e-3 || touch < 1e-3) {
       delete F[k];
       continue;
     }
+    // Reaching past the tile's end only where nothing else is.
+    const own = ownerOf(k);
+    const bumps = Object.keys(F).some((o) => o !== k && ownerOf(o) !== own && overlaps(a.x, a.x + a.w, F[o].x, F[o].x + F[o].w) && overlaps(a.y, a.y + a.h, F[o].y, F[o].y + F[o].h));
+    if (bumps) {
+      const lo = Math.max(a[p], m[p]);
+      const hi = Math.min(a[p] + a[s], m[p] + m[s]);
+      a[p] = lo;
+      a[s] = hi - lo;
+    }
+    const lo = a[p];
+    const hi = a[p] + a[s];
     if (Math.abs(lo - m[p]) < 1e-4 && Math.abs(hi - (m[p] + m[s])) < 1e-4) {
       // As wide as the tile: the tile simply grows.
       if (a.side === 'n') m.h += m.y - a.y, (m.y = a.y);
@@ -447,6 +457,123 @@ export function shapeSides(F, id) {
       }
       if (pieces.length) out.push({ side, at, a, b, pieces });
     });
+  }
+  return out;
+}
+
+// Drag just one stretch of a tile's side (the part of a side between other
+// parts of the shape), leaving the rest of that side where it is.
+// Outward, the stretch grows a new part. Inward, the stretch is split off the
+// tile as its own part and pushed in. Returns the new places, or null when the
+// shape cannot be split that way (the whole side moves instead).
+export function moveStretch(start, id, s, to, min) {
+  const F = cloneFree(start);
+  const m = start[id];
+  const side = s.side;
+  const v = side === 'w' || side === 'e';
+  const lo = v ? m.y : m.x;
+  const hi = lo + (v ? m.h : m.w);
+  const out = side === 'w' || side === 'n' ? s.at - to : to - s.at;
+  if (out > 0) {
+    if (out < min / 2) return F;
+    const key = newArmKey(F, id);
+    F[key] = v
+      ? { x: s.at, y: s.a, w: 0, h: s.b - s.a, side }
+      : { x: s.a, y: s.at, w: s.b - s.a, h: 0, side };
+    moveEdge(F, cloneFree(F), key, side, to, min);
+    return F;
+  }
+  const atStart = Math.abs(s.a - lo) < 1e-6;
+  const atEnd = Math.abs(s.b - hi) < 1e-6;
+  if (atStart === atEnd) return null; // a stretch in the middle, or the whole side
+  // The rest of the tile stays the main part; the stretch hangs off it.
+  const r0 = atStart ? s.b : lo;
+  const r1 = atStart ? hi : s.a;
+  const main = v ? { ...m, y: r0, h: r1 - r0 } : { ...m, x: r0, w: r1 - r0 };
+  const stripSide = v ? (atStart ? 'n' : 's') : atStart ? 'w' : 'e';
+  const strip = v
+    ? { x: m.x, y: s.a, w: m.w, h: s.b - s.a, side: stripSide }
+    : { x: s.a, y: m.y, w: s.b - s.a, h: m.h, side: stripSide };
+  // Every other part must still sit on the new main part.
+  for (const k of armsOf(start, id)) {
+    const f = start[k];
+    const inner = armEdges(f).inner;
+    const edge = f.side === 'n' ? main.y : f.side === 's' ? main.y + main.h : f.side === 'w' ? main.x : main.x + main.w;
+    const a = f.side === 'n' || f.side === 's' ? f.x : f.y;
+    const b = a + (f.side === 'n' || f.side === 's' ? f.w : f.h);
+    const mlo = f.side === 'n' || f.side === 's' ? main.x : main.y;
+    const mhi = mlo + (f.side === 'n' || f.side === 's' ? main.w : main.h);
+    if (Math.abs(inner - edge) > 1e-6 || Math.min(b, mhi) - Math.max(a, mlo) < 1e-3) return null;
+  }
+  F[id] = main;
+  const key = newArmKey(F, id);
+  F[key] = strip;
+  moveEdge(F, cloneFree(F), key, side, to, min);
+  return F;
+}
+
+// The handles along a tile's outline: one per straight side, or, where a side
+// faces different things (a tile here, empty space there), one per stretch,
+// so each stretch can be dragged on its own. Very short stretches join the
+// longer one next to them.
+export function sideStretches(F, id, min) {
+  const own = new Set([id, ...armsOf(F, id)]);
+  const out = [];
+  for (const s of shapeSides(F, id)) {
+    const flat = s.side === 'n' || s.side === 's';
+    const marks = [];
+    if (s.at > 1e-4 && s.at < 1 - 1e-4) {
+      for (const k in F) {
+        if (own.has(k)) continue;
+        const f = F[k];
+        const end = s.side === 'n' ? f.y + f.h : s.side === 's' ? f.y : s.side === 'w' ? f.x + f.w : f.x;
+        if (Math.abs(end - s.at) > 1e-4) continue;
+        const lo = flat ? f.x : f.y;
+        const hi = lo + (flat ? f.w : f.h);
+        const a = Math.max(lo, s.a);
+        const b = Math.min(hi, s.b);
+        if (b - a > 1e-6) marks.push([a, b, ownerOf(k)]);
+      }
+    }
+    marks.sort((p, q) => p[0] - q[0]);
+    let segs = [];
+    let cur = s.a;
+    for (const [a, b, who] of marks) {
+      if (a - cur > 1e-6) segs.push([cur, a, null]);
+      if (b > cur) segs.push([Math.max(a, cur), b, who]);
+      cur = Math.max(cur, b);
+    }
+    if (s.b - cur > 1e-6) segs.push([cur, s.b, null]);
+    const join = () => {
+      const merged = [];
+      for (const g of segs) {
+        const last = merged[merged.length - 1];
+        if (last && last[2] === g[2]) last[1] = g[1];
+        else merged.push([...g]);
+      }
+      segs = merged;
+    };
+    join();
+    for (let guard = 0; guard < 50 && segs.length > 1; guard++) {
+      const i = segs.findIndex((g) => g[1] - g[0] < min);
+      if (i < 0) break;
+      const left = segs[i - 1];
+      const right = segs[i + 1];
+      const into = !right || (left && left[1] - left[0] >= right[1] - right[0]) ? left : right;
+      if (into === left) left[1] = segs[i][1];
+      else right[0] = segs[i][0];
+      segs.splice(i, 1);
+      join();
+    }
+    for (const [a, b, faces] of segs) {
+      const pieces = s.pieces.filter(([k]) => {
+        const f = F[k];
+        const lo = flat ? f.x : f.y;
+        const hi = lo + (flat ? f.w : f.h);
+        return Math.min(hi, b) - Math.max(lo, a) > 1e-6;
+      });
+      if (pieces.length) out.push({ side: s.side, at: s.at, a, b, pieces, faces });
+    }
   }
   return out;
 }

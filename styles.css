@@ -467,3 +467,5 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
   .btn-play-tool span { display: none; }
   .btn-play-tool { padding: 0 12px; }
 }
+/* A hand-shaped grid: side handles follow what each side faces (see free.js). */
+.frame.is-free .handle-n, .frame.is-free .handle-e, .frame.is-free .handle-s, .frame.is-free .handle-w { display: none; }

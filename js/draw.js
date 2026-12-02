@@ -81,14 +81,25 @@ export function tileShape(design, geo, id) {
   const main = geo.rects[id];
   const parts = [main];
   for (const k of arms) {
-    const r = { ...geo.rects[k] };
+    const r = geo.rects[k];
     const side = design.free[k].side;
-    // Reach across the gap into the tile, so the two read as one piece.
-    if (side === 'n') r.h += g;
-    else if (side === 's') (r.y -= g), (r.h += g);
-    else if (side === 'w') r.w += g;
-    else (r.x -= g), (r.w += g);
     parts.push(r);
+    // A bridge across the gap, only where the part and the tile face each
+    // other, so the two read as one piece (and a part reaching past the
+    // tile's end gets no bump).
+    if (side === 'n' || side === 's') {
+      const x0 = Math.max(r.x, main.x);
+      const x1 = Math.min(r.x + r.w, main.x + main.w);
+      const y0 = side === 'n' ? r.y + r.h - 1 : main.y + main.h - 1;
+      const y1 = side === 'n' ? main.y + 1 : r.y + 1;
+      if (x1 > x0) parts.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    } else {
+      const y0 = Math.max(r.y, main.y);
+      const y1 = Math.min(r.y + r.h, main.y + main.h);
+      const x0 = side === 'w' ? r.x + r.w - 1 : main.x + main.w - 1;
+      const x1 = side === 'w' ? main.x + 1 : r.x + 1;
+      if (y1 > y0) parts.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
   }
   const x0 = Math.min(...parts.map((r) => r.x));
   const y0 = Math.min(...parts.map((r) => r.y));
