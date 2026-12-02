@@ -318,10 +318,6 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 }
 .text-in:focus-visible { box-shadow: 0 0 0 2px var(--accent); outline: 0; }
 .field-label { color: var(--muted); font-size: 12px; margin-bottom: -6px; }
-.media-pick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
-.media-pick .thumb { border-radius: 8px; }
-.media-pick .thumb[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--accent); }
-.media-pick .thumb .badge { right: 3px; bottom: 3px; padding: 0 3px; }
 .empty-note { color: var(--muted); font-size: 12.5px; margin: 0; background: var(--page); border-radius: 12px; padding: 12px; }
 .row-actions { display: flex; gap: 6px; justify-content: space-between; }
 .add-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
@@ -434,3 +430,10 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 /* A shaped tile shows one solid handle per straight side instead of the box handles. */
 .tile.is-shaped .handle[data-dir] { display: none; }
 .handle-side, .handle-side:hover { background: var(--accent); box-shadow: 0 0 0 2px var(--stage); }
+
+/* Tile panel: just the picture in this tile, and a way to replace it. */
+.current-media { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.current-media .thumb { width: 44px; height: 44px; cursor: default; }
+.current-media .thumb:hover { box-shadow: none; }
+.current-name { font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.current-media .btn { padding: 0 10px; font-size: 12.5px; gap: 5px; }

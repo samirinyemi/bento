@@ -639,11 +639,13 @@ function renderTilePanel() {
       .join('')}</div>`;
   if (t.kind === 'media') {
     html += '<div class="field-label">Picture or video</div>';
-    html += media.length
-      ? `<div class="media-pick">${media
-          .map((m) => `<button type="button" class="thumb" data-pick="${m.id}" aria-pressed="${t.media === m.id}" aria-label="Use ${esc(m.name)}">${thumbInner(m)}</button>`)
-          .join('')}<button type="button" class="thumb add-thumb" data-add aria-label="Add a picture or video"><i data-lucide="plus"></i></button></div>`
+    // Only what is in this tile. Every picture lives in Your work, and
+    // clicking one there puts it in the selected tile.
+    const cur = urlFor(t) && mediaById(t.media);
+    html += cur
+      ? `<div class="current-media"><div class="thumb">${thumbInner(cur)}</div><span class="current-name">${esc(cur.name)}</span><button type="button" class="btn btn-soft" data-add><i data-lucide="replace"></i>Replace</button></div>`
       : '<button type="button" class="btn btn-soft btn-block" data-add><i data-lucide="image-plus"></i>Add a picture or video</button>';
+    if (media.length) html += `<p class="hint">Or click a picture in Your work to put it here.</p>`;
     if (urlFor(t)) {
       const z = Math.round((t.zoom || 1) * 100);
       const fit = t.fit === 'fit' ? 'fit' : 'fill';
