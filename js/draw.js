@@ -2,6 +2,7 @@
 // you download matches what you see.
 
 import { SIZES } from './layout.js';
+import { armsOf, outlineOf } from './free.js';
 
 export const FONT_STACK = 'Onest, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
 export const fontStr = (weight, size) => `${weight} ${size}px ${FONT_STACK}`;
@@ -68,6 +69,80 @@ export function freeGeometry(design) {
 }
 
 export const radiusFor = (design, r) => Math.max(0, Math.min(design.radius, r.w / 2, r.h / 2));
+
+// A tile with arms (an L shape, say): its pieces in pixels, joined with no gap
+// between them, the box around them, and the outline to cut it to.
+export function tileShape(design, geo, id) {
+  if (!design.free || !geo.rects[id]) return null;
+  const arms = armsOf(design.free, id).filter((k) => geo.rects[k]);
+  if (!arms.length) return null;
+  const g = design.gap;
+  const main = geo.rects[id];
+  const parts = [main];
+  for (const k of arms) {
+    const r = { ...geo.rects[k] };
+    const side = design.free[k].side;
+    // Reach across the gap into the tile, so the two read as one piece.
+    if (side === 'n') r.h += g;
+    else if (side === 's') (r.y -= g), (r.h += g);
+    else if (side === 'w') r.w += g;
+    else (r.x -= g), (r.w += g);
+    parts.push(r);
+  }
+  const x0 = Math.min(...parts.map((r) => r.x));
+  const y0 = Math.min(...parts.map((r) => r.y));
+  const x1 = Math.max(...parts.map((r) => r.x + r.w));
+  const y1 = Math.max(...parts.map((r) => r.y + r.h));
+  const box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  return { box, main, loops: outlineOf(parts), radius: Math.max(0, design.radius) };
+}
+
+// Each corner rounded, outward and inward, never more than half an edge.
+function cornerRadii(pts, R) {
+  return pts.map((v, i) => {
+    const a = pts[(i - 1 + pts.length) % pts.length];
+    const b = pts[(i + 1) % pts.length];
+    return Math.min(R, Math.hypot(v.x - a.x, v.y - a.y) / 2, Math.hypot(b.x - v.x, b.y - v.y) / 2);
+  });
+}
+
+export function traceShape(ctx, shape, scale) {
+  ctx.beginPath();
+  for (const pts of shape.loops) {
+    const P = pts.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+    const rs = cornerRadii(P, shape.radius * scale);
+    const last = P[P.length - 1];
+    ctx.moveTo((last.x + P[0].x) / 2, (last.y + P[0].y) / 2);
+    P.forEach((v, i) => {
+      const n = P[(i + 1) % P.length];
+      ctx.arcTo(v.x, v.y, n.x, n.y, rs[i]);
+    });
+    ctx.closePath();
+  }
+}
+
+// The same outline as an SVG path, in pixels from (ox, oy), times k.
+export function shapePath(shape, ox, oy, k) {
+  let d = '';
+  const f = (n) => Math.round(n * 100) / 100;
+  for (const pts of shape.loops) {
+    const P = pts.map((p) => ({ x: (p.x - ox) * k, y: (p.y - oy) * k }));
+    const rs = cornerRadii(P, shape.radius * k);
+    P.forEach((v, i) => {
+      const a = P[(i - 1 + P.length) % P.length];
+      const b = P[(i + 1) % P.length];
+      const r = rs[i];
+      const la = Math.hypot(a.x - v.x, a.y - v.y) || 1;
+      const lb = Math.hypot(b.x - v.x, b.y - v.y) || 1;
+      const p1 = { x: v.x + ((a.x - v.x) / la) * r, y: v.y + ((a.y - v.y) / la) * r };
+      const p2 = { x: v.x + ((b.x - v.x) / lb) * r, y: v.y + ((b.y - v.y) / lb) * r };
+      const turn = (v.x - a.x) * (b.y - v.y) - (v.y - a.y) * (b.x - v.x);
+      d += `${i ? 'L' : 'M'}${f(p1.x)} ${f(p1.y)}A${f(r)} ${f(r)} 0 0 ${turn > 0 ? 1 : 0} ${f(p2.x)} ${f(p2.y)}`;
+    });
+    d += 'Z';
+  }
+  return d;
+}
 
 // --- Text --------------------------------------------------------------------
 
@@ -241,11 +316,15 @@ export function drawDesign(ctx, design, place, rows, scale, sources) {
   const spill = [];
   for (const id of design.order) {
     const t = design.tiles[id];
-    const r0 = geo.rects[id];
-    if (!t || !r0) continue;
+    const main = geo.rects[id];
+    if (!t || !main) continue;
+    const shape = tileShape(design, geo, id);
+    // A shaped tile's picture fills the box around all its pieces.
+    const r0 = shape && t.kind === 'media' ? shape.box : main;
     const r = { x: r0.x * scale, y: r0.y * scale, w: r0.w * scale, h: r0.h * scale };
     ctx.save();
-    roundRect(ctx, r.x, r.y, r.w, r.h, radiusFor(design, r0) * scale);
+    if (shape) traceShape(ctx, shape, scale);
+    else roundRect(ctx, r.x, r.y, r.w, r.h, radiusFor(design, r0) * scale);
     ctx.clip();
     if (t.kind === 'media') {
       const src = t.media ? sources.get(t.media) : null;
@@ -260,7 +339,8 @@ export function drawDesign(ctx, design, place, rows, scale, sources) {
       }
     } else {
       ctx.fillStyle = t.color;
-      ctx.fillRect(r.x, r.y, r.w, r.h);
+      if (shape) ctx.fillRect(shape.box.x * scale, shape.box.y * scale, shape.box.w * scale, shape.box.h * scale);
+      else ctx.fillRect(r.x, r.y, r.w, r.h);
       const ink = textColorFor(t.color);
       ctx.textBaseline = 'middle';
       for (const line of textLines(t, r0.w, r0.h)) {

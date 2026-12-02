@@ -417,3 +417,17 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 .hole-add:hover { transform: scale(1.06); }
 .hole-add:active { transform: scale(0.94); }
 .hole-add:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+/* Shaped tiles (an L): the outline is drawn as a path, not a rounded box. */
+.tile.is-shaped::before { display: none; }
+.tile-ring { position: absolute; overflow: visible; pointer-events: none; z-index: 2; display: none; }
+.tile-ring path { fill: none; stroke: var(--accent); stroke-width: 2.5; }
+.tile.is-shaped.is-selected .tile-ring, .tile.is-shaped.is-drop .tile-ring { display: block; }
+.tile.is-shaped.is-drop .tile-ring path { stroke-dasharray: 6 4; }
+/* Grow part of a side: a hollow handle, so it reads apart from the others. */
+.handle-arm {
+  transform: translate(-50%, -50%); background: var(--stage); box-shadow: 0 0 0 2px var(--accent);
+}
+.handle-arm.is-h { width: 28px; height: 6px; cursor: ns-resize; }
+.handle-arm.is-v { width: 6px; height: 28px; cursor: ew-resize; }
+.handle-arm:hover { background: var(--accent); }

@@ -234,3 +234,188 @@ export function tileAt(F, x, y, skip) {
   }
   return null;
 }
+
+// --- Shaped tiles (an L, or more) -------------------------------------------
+// A tile can grow an extra part ("arm") out of one side, into empty space.
+// Arms sit in the same map, keyed "<tile id>~<n>", with the side they grow
+// from, so lines, edges and empty spaces treat them like any other piece.
+
+export const isArm = (key) => key.includes('~');
+export const ownerOf = (key) => key.split('~')[0];
+export const armsOf = (F, id) => Object.keys(F).filter((k) => k.startsWith(`${id}~`));
+
+export function newArmKey(F, id) {
+  let n = 0;
+  while (F[`${id}~${n}`]) n++;
+  return `${id}~${n}`;
+}
+
+// The edge an arm grows from (inner) and its free edge (outer).
+export function armEdges(f) {
+  if (f.side === 'n') return { inner: f.y + f.h, outer: f.y };
+  if (f.side === 's') return { inner: f.y, outer: f.y + f.h };
+  if (f.side === 'w') return { inner: f.x + f.w, outer: f.x };
+  return { inner: f.x, outer: f.x + f.w };
+}
+
+// Keep every arm attached to its tile: its inner edge stays on the tile's
+// side and it never reaches past the tile's ends. An arm as wide as the whole
+// side becomes part of the tile; one with no size left goes away.
+export function tidyArms(F) {
+  for (const k of Object.keys(F)) {
+    if (!isArm(k)) continue;
+    const a = F[k];
+    const m = F[ownerOf(k)];
+    if (!m) {
+      delete F[k];
+      continue;
+    }
+    const v = a.side === 'n' || a.side === 's';
+    if (a.side === 'n') a.h = m.y - a.y;
+    else if (a.side === 's') {
+      const outer = a.y + a.h;
+      a.y = m.y + m.h;
+      a.h = outer - a.y;
+    } else if (a.side === 'w') a.w = m.x - a.x;
+    else {
+      const outer = a.x + a.w;
+      a.x = m.x + m.w;
+      a.w = outer - a.x;
+    }
+    const p = v ? 'x' : 'y';
+    const s = v ? 'w' : 'h';
+    const lo = Math.max(a[p], m[p]);
+    const hi = Math.min(a[p] + a[s], m[p] + m[s]);
+    a[p] = lo;
+    a[s] = hi - lo;
+    if (a.w < 1e-3 || a.h < 1e-3) {
+      delete F[k];
+      continue;
+    }
+    if (Math.abs(lo - m[p]) < 1e-4 && Math.abs(hi - (m[p] + m[s])) < 1e-4) {
+      // As wide as the tile: the tile simply grows.
+      if (a.side === 'n') m.h += m.y - a.y, (m.y = a.y);
+      else if (a.side === 's') m.h += a.h;
+      else if (a.side === 'w') m.w += m.x - a.x, (m.x = a.x);
+      else m.w += a.w;
+      delete F[k];
+    }
+  }
+}
+
+// Swap two tiles' places, shapes and all.
+export function swapPlaces(F, a, b) {
+  const fa = F[a];
+  F[a] = F[b];
+  F[b] = fa;
+  const armsA = armsOf(F, a).map((k) => [k, F[k]]);
+  const armsB = armsOf(F, b).map((k) => [k, F[k]]);
+  for (const [k] of [...armsA, ...armsB]) delete F[k];
+  for (const [, f] of armsA) F[newArmKey(F, b)] = f;
+  for (const [, f] of armsB) F[newArmKey(F, a)] = f;
+}
+
+// Where a tile can grow an arm: the parts of a side that face empty space,
+// when only part of that side is open (a fully open side just grows the tile).
+export function armSpots(F, id, min) {
+  const m = F[id];
+  const out = [];
+  for (const side of ['n', 's', 'w', 'e']) {
+    const v = side === 'w' || side === 'e';
+    const at = side === 'n' ? m.y : side === 's' ? m.y + m.h : side === 'w' ? m.x : m.x + m.w;
+    if (at < 1e-4 || at > 1 - 1e-4) continue;
+    const lo = v ? m.y : m.x;
+    const hi = lo + (v ? m.h : m.w);
+    const covered = [];
+    for (const k in F) {
+      if (k === id) continue;
+      const f = F[k];
+      const end = side === 'n' ? f.y + f.h : side === 's' ? f.y : side === 'w' ? f.x + f.w : f.x;
+      if (Math.abs(end - at) > 1e-4) continue;
+      const a = v ? f.y : f.x;
+      const b = a + (v ? f.h : f.w);
+      if (Math.min(b, hi) - Math.max(a, lo) > 1e-6) covered.push([Math.max(a, lo), Math.min(b, hi)]);
+    }
+    if (!covered.length) continue;
+    covered.sort((p, q) => p[0] - q[0]);
+    const gaps = [];
+    let cur = lo;
+    for (const [a, b] of covered) {
+      if (a - cur > 1e-6) gaps.push([cur, a]);
+      cur = Math.max(cur, b);
+    }
+    if (hi - cur > 1e-6) gaps.push([cur, hi]);
+    for (const [a, b] of gaps) {
+      if (b - a < min) continue;
+      // Room to grow: up to the nearest piece in the way.
+      let room = side === 'n' || side === 'w' ? at : 1 - at;
+      for (const k in F) {
+        const f = F[k];
+        const fa = v ? f.y : f.x;
+        const fb = fa + (v ? f.h : f.w);
+        if (Math.min(fb, b) - Math.max(fa, a) <= 1e-6) continue;
+        const near = side === 'n' ? at - (f.y + f.h) : side === 's' ? f.y - at : side === 'w' ? at - (f.x + f.w) : f.x - at;
+        if (near > -1e-4) room = Math.min(room, Math.max(0, near));
+      }
+      if (room >= min) out.push({ side, at, a, b });
+    }
+  }
+  return out;
+}
+
+// The outline of a set of rectangles (pixels), as loops of corner points,
+// going clockwise on screen.
+export function outlineOf(rects) {
+  const uniq = (vals) => {
+    const out = [];
+    for (const v of vals.sort((a, b) => a - b)) if (!out.length || v - out[out.length - 1] > 0.01) out.push(v);
+    return out;
+  };
+  const xs = uniq(rects.flatMap((r) => [r.x, r.x + r.w]));
+  const ys = uniq(rects.flatMap((r) => [r.y, r.y + r.h]));
+  const nx = xs.length - 1;
+  const ny = ys.length - 1;
+  const on = (i, j) => {
+    if (i < 0 || j < 0 || i >= nx || j >= ny) return false;
+    const cx = (xs[i] + xs[i + 1]) / 2;
+    const cy = (ys[j] + ys[j + 1]) / 2;
+    return rects.some((r) => cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h);
+  };
+  const edges = new Map();
+  const add = (x1, y1, x2, y2) => {
+    const key = `${x1},${y1}`;
+    if (!edges.has(key)) edges.set(key, []);
+    edges.get(key).push([x2, y2]);
+  };
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      if (!on(i, j)) continue;
+      if (!on(i, j - 1)) add(xs[i], ys[j], xs[i + 1], ys[j]);
+      if (!on(i + 1, j)) add(xs[i + 1], ys[j], xs[i + 1], ys[j + 1]);
+      if (!on(i, j + 1)) add(xs[i + 1], ys[j + 1], xs[i], ys[j + 1]);
+      if (!on(i - 1, j)) add(xs[i], ys[j + 1], xs[i], ys[j]);
+    }
+  }
+  const loops = [];
+  for (const [startKey, list] of edges) {
+    while (list.length) {
+      const pts = [];
+      let [x, y] = startKey.split(',').map(Number);
+      for (let guard = 0; guard < 4000; guard++) {
+        const from = edges.get(`${x},${y}`);
+        if (!from || !from.length) break;
+        pts.push({ x, y });
+        [x, y] = from.shift();
+        if (`${x},${y}` === startKey) break;
+      }
+      // Keep only the corners.
+      const corners = pts.filter((p, i) => {
+        const a = pts[(i - 1 + pts.length) % pts.length];
+        const b = pts[(i + 1) % pts.length];
+        return !((a.x === p.x && p.x === b.x) || (a.y === p.y && p.y === b.y));
+      });
+      if (corners.length >= 4) loops.push(corners);
+    }
+  }
+  return loops;
+}

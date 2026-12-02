@@ -1,10 +1,13 @@
 import { SIZES, PRESETS, MAX_COLS, MAX_ROWS, MAX_SPAN_H, flow, fillGaps, autoLayout, orderForDrop, signature } from './layout.js';
-import { toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt, emptySpaces } from './free.js';
+import {
+  toFree, cloneFree, lineThrough, slideLine, moveEdge, snapTo, tileAt, emptySpaces,
+  ownerOf, armsOf, newArmKey, armEdges, tidyArms, swapPlaces, armSpots,
+} from './free.js';
 import { RECIPES, isRecipe, buildRecipe } from './recipes.js';
 import { putBlob, getBlob, delBlob, loadState, saveState } from './store.js';
 import { readFile, makeSamples } from './media.js';
 import {
-  geometry, freeGeometry, radiusFor, textLines, textColorFor, isLight, grain, GRAIN_PX, cssBackground, mediaBox,
+  geometry, freeGeometry, radiusFor, tileShape, shapePath, textLines, textColorFor, isLight, grain, GRAIN_PX, cssBackground, mediaBox,
   renderPNG, renderVideo, shareOrDownload, wantsShareSheet, videoMime,
 } from './draw.js';
 
@@ -126,6 +129,7 @@ function relayout(d, preset = d.preset, seed = d.seed) {
 function compute() {
   if (D.free && !D.order.every((id) => D.free[id])) D.free = null;
   if (D.free) {
+    tidyArms(D.free);
     live.place = D.free;
     live.usedRows = live.rows = Math.max(1, D.rows);
     live.geo = freeGeometry(D);
@@ -168,6 +172,12 @@ const currentFree = () => D.free || toFree(live.place, D.cols, live.rows);
 function minFrac(dir) {
   const { w: W, h: H } = SIZES[D.size];
   return 56 / ((dir === 'v' ? W : H) - D.gap);
+}
+
+// The box a tile's picture fills: the main piece, or all pieces of a shape.
+function pictureRect(id) {
+  const shape = tileShape(D, live.geo, id);
+  return shape ? shape.box : live.geo.rects[id];
 }
 
 // A tile's real size in the 1x post, in pixels, for labels.
@@ -332,8 +342,9 @@ function renderFrame() {
     el.style.width = `${r.w * scale}px`;
     el.style.height = `${r.h * scale}px`;
     el.style.borderRadius = `${rad}px`;
-    rec.inner.style.borderRadius = `${rad}px`;
-    fillTile(rec, t, r, scale);
+    const shape = tileShape(D, live.geo, id);
+    shapeTile(rec, shape, r, scale, rad);
+    fillTile(rec, t, shape && t.kind === 'media' ? shape.box : r, scale, shape ? { x: r.x - shape.box.x, y: r.y - shape.box.y } : null);
     decorate(rec, id, i, t);
     if (fresh) {
       void el.offsetWidth;
@@ -391,7 +402,39 @@ function makeTileEl(id, i) {
   return { el, inner, spill, sig: '', deco: null };
 }
 
-function fillTile(rec, t, r, scale) {
+// A shaped tile (an L, say): the tile box stays on its main piece, so the
+// handles and label sit where they always do; the picture and its outline
+// cover every piece and are cut to the shape.
+function shapeTile(rec, shape, r, scale, rad) {
+  const { el, inner, spill } = rec;
+  el.classList.toggle('is-shaped', !!shape);
+  if (!shape) {
+    for (const node of [inner, spill]) node.style.left = node.style.top = node.style.width = node.style.height = '';
+    inner.style.clipPath = '';
+    inner.style.borderRadius = `${rad}px`;
+    if (rec.ring) rec.ring.remove(), (rec.ring = null);
+    return;
+  }
+  const b = shape.box;
+  const box = `left:${(b.x - r.x) * scale}px;top:${(b.y - r.y) * scale}px;width:${b.w * scale}px;height:${b.h * scale}px`;
+  inner.style.cssText += `;${box}`;
+  spill.style.cssText += `;${box}`;
+  inner.style.borderRadius = '0';
+  const d = shapePath(shape, b.x, b.y, scale);
+  inner.style.clipPath = `path('${d}')`;
+  if (!rec.ring) {
+    rec.ring = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    rec.ring.setAttribute('class', 'tile-ring');
+    rec.ring.setAttribute('aria-hidden', 'true');
+    rec.ring.innerHTML = '<path/>';
+    el.append(rec.ring);
+  }
+  rec.ring.style.cssText = box;
+  rec.ring.setAttribute('viewBox', `0 0 ${b.w * scale} ${b.h * scale}`);
+  rec.ring.firstChild.setAttribute('d', d);
+}
+
+function fillTile(rec, t, r, scale, textOff = null) {
   const url = urlFor(t);
   const m = url && mediaById(t.media);
   const unclipped = t.kind === 'media' && t.clip === false;
@@ -448,10 +491,12 @@ function fillTile(rec, t, r, scale) {
     inner.style.background = t.color;
     const box = inner.querySelector('.text-box');
     const ink = textColorFor(t.color);
+    const ox = textOff ? textOff.x : 0;
+    const oy = textOff ? textOff.y : 0;
     box.innerHTML = textLines(t, r.w, r.h)
       .map(
         (l) =>
-          `<div class="text" style="left:${l.x * scale}px;top:${l.y * scale}px;font-weight:${l.weight};font-size:${l.size * scale}px;line-height:${l.lh};color:${ink};opacity:${l.soft ? 0.78 : 1}">${esc(l.text) || '&nbsp;'}</div>`
+          `<div class="text" style="left:${(l.x + ox) * scale}px;top:${(l.y + oy) * scale}px;font-weight:${l.weight};font-size:${l.size * scale}px;line-height:${l.lh};color:${ink};opacity:${l.soft ? 0.78 : 1}">${esc(l.text) || '&nbsp;'}</div>`
       )
       .join('');
   }
@@ -475,9 +520,47 @@ function decorate(rec, id, i, t) {
     rec.deco.remove();
     rec.deco = null;
   }
+  renderArmHandles(rec, id, sel);
   const adjusting = sel && adjust === id;
   rec.el.classList.toggle('is-adjusting', adjusting);
   if (sel) rec.deco.querySelector('.tag').textContent = adjusting ? 'Drag to move the picture' : `Tile ${i + 1} · ${kindName(t)} · ${px.w} × ${px.h}`;
+}
+
+// Hollow handles for growing part of a side into empty space (an L shape),
+// and for the free edge of each part already grown.
+function renderArmHandles(rec, id, sel) {
+  for (const h of rec.el.querySelectorAll('.handle-arm')) h.remove();
+  if (!sel || !D.free || !D.free[id] || adjust === id) return;
+  const { AW, AH } = live.geo;
+  const g = D.gap;
+  const r = live.geo.rects[id];
+  const k = live.scale;
+  const place = (side, at, a, b, data) => {
+    const v = side === 'w' || side === 'e';
+    const mid = (a + b) / 2;
+    // The visible edge: the line's place, moved half a gap toward the tile side.
+    const across = v ? g / 2 + at * AW + (side === 'w' ? g / 2 : -g / 2) : g / 2 + at * AH + (side === 'n' ? g / 2 : -g / 2);
+    const along = v ? g / 2 + mid * AH : g / 2 + mid * AW;
+    const x = v ? across : along;
+    const y = v ? along : across;
+    const h = document.createElement('span');
+    h.className = `handle handle-arm ${v ? 'is-v' : 'is-h'}`;
+    h.style.left = `${(x - r.x) * k}px`;
+    h.style.top = `${(y - r.y) * k}px`;
+    Object.assign(h.dataset, data);
+    h.title = 'Drag to grow this part into the empty space';
+    rec.el.append(h);
+  };
+  for (const s of armSpots(D.free, id, minFrac('v'))) {
+    place(s.side, s.at, s.a, s.b, { spot: JSON.stringify(s) });
+  }
+  for (const key of armsOf(D.free, id)) {
+    const f = D.free[key];
+    const v = f.side === 'w' || f.side === 'e';
+    // On the part's free edge, which faces the same way as the side it grew from.
+    const a = v ? f.y : f.x;
+    place(f.side, armEdges(f).outer, a, a + (v ? f.h : f.w), { arm: key });
+  }
 }
 
 function renderToolbar() {
@@ -747,7 +830,10 @@ function removeTile(id) {
   if (!D.tiles[id]) return;
   change((d) => {
     delete d.tiles[id];
-    if (d.free) delete d.free[id];
+    if (d.free) {
+      delete d.free[id];
+      for (const k of armsOf(d.free, id)) delete d.free[k];
+    }
     d.order = d.order.filter((x) => x !== id);
     if (d.auto && d.order.length) relayout(d);
   });
@@ -763,9 +849,7 @@ function moveSelected(delta) {
     const other = ord[clamp(i + delta, 0, ord.length - 1)];
     if (!other || other === selected) return;
     return change((d) => {
-      const a = d.free[selected];
-      d.free[selected] = d.free[other];
-      d.free[other] = a;
+      swapPlaces(d.free, selected, other);
       d.auto = false;
     });
   }
@@ -1124,15 +1208,20 @@ function lineAt(clientX, clientY) {
   const tolPx = Math.max(D.gap / 2 + 1, (phone.matches ? 12 : 7) / live.scale);
   const tx = tolPx / p.AW;
   const ty = tolPx / p.AH;
+  // The join inside a shaped tile is not a line between tiles.
+  const sameTile = (id, x, y) => {
+    const o = tileAt(F, x, y, id);
+    return o && ownerOf(o) === ownerOf(id);
+  };
   for (const id in F) {
     const f = F[id];
     const right = f.x + f.w;
-    if (right < 1 - 1e-4 && Math.abs(p.x - right) <= tx && p.y >= f.y && p.y <= f.y + f.h) {
+    if (right < 1 - 1e-4 && Math.abs(p.x - right) <= tx && p.y >= f.y && p.y <= f.y + f.h && !sameTile(id, right + 1e-3, p.y)) {
       const l = lineThrough(F, 'v', right, p.y);
       if (l) return l;
     }
     const bottom = f.y + f.h;
-    if (bottom < 1 - 1e-4 && Math.abs(p.y - bottom) <= ty && p.x >= f.x && p.x <= f.x + f.w) {
+    if (bottom < 1 - 1e-4 && Math.abs(p.y - bottom) <= ty && p.x >= f.x && p.x <= f.x + f.w && !sameTile(id, p.x, bottom + 1e-3)) {
       const l = lineThrough(F, 'h', bottom, p.x);
       if (l) return l;
     }
@@ -1213,6 +1302,23 @@ function onPointerDown(e) {
   const tileEl = e.target.closest('.tile');
   if (!tileEl) return select(null);
   const id = tileEl.dataset.id;
+  if (handle && (handle.dataset.spot || handle.dataset.arm)) {
+    e.preventDefault();
+    const before = snapshot();
+    const start = cloneFree(D.free);
+    let key = handle.dataset.arm;
+    if (!key) {
+      // A new part, no size yet, growing out of the open stretch of the side.
+      const s = JSON.parse(handle.dataset.spot);
+      key = newArmKey(start, id);
+      const v = s.side === 'w' || s.side === 'e';
+      start[key] = v ? { x: s.at, y: s.a, w: 0, h: s.b - s.a, side: s.side } : { x: s.a, y: s.at, w: s.b - s.a, h: 0, side: s.side };
+    }
+    resize = { id, arm: key, x: e.clientX, y: e.clientY, start, before, moved: false };
+    frame.classList.add('no-anim');
+    capture(frame, e.pointerId);
+    return;
+  }
   if (handle) {
     e.preventDefault();
     const before = snapshot();
@@ -1228,7 +1334,7 @@ function onPointerDown(e) {
     e.preventDefault();
     const t = D.tiles[id];
     const m = mediaById(t.media);
-    const r = live.geo.rects[id];
+    const r = pictureRect(id);
     const b = m && mediaBox(m.w, m.h, r.w * live.scale, r.h * live.scale, t);
     if (b) {
       pan = {
@@ -1289,6 +1395,7 @@ function applyMove(e) {
     const snapped = e.altKey ? null : snapTo(to, start, line.dir, new Set([...line.A, ...line.B]), 4 / live.scale / A, { a: line.a, b: line.b });
     if (snapped !== null) to = snapped;
     firstMove(divider);
+    D.free = cloneFree(start);
     const at = slideLine(D.free, start, line, to, minFrac(line.dir));
     compute();
     renderFrame();
@@ -1318,6 +1425,31 @@ function applyMove(e) {
     renderFrame();
     return;
   }
+  if (resize && resize.arm) {
+    // Grow (or shrink) one part of the tile, as with any edge: into empty space
+    // it grows; into a neighbour, the neighbour shrinks. Back past its start, it goes.
+    const { start, arm } = resize;
+    const { w: W, h: H } = SIZES[D.size];
+    const f0 = start[arm];
+    const v = f0.side === 'w' || f0.side === 'e';
+    const A = (v ? W : H) - D.gap;
+    const { inner, outer } = armEdges(f0);
+    let to = outer + (v ? e.clientX - resize.x : e.clientY - resize.y) / live.scale / A;
+    const near = v ? { a: f0.y, b: f0.y + f0.h } : { a: f0.x, b: f0.x + f0.w };
+    const sn = e.altKey ? null : snapTo(to, start, v ? 'v' : 'h', new Set([arm, resize.id]), 4 / live.scale / A, near);
+    if (sn !== null) to = sn;
+    firstMove(resize);
+    D.free = cloneFree(start);
+    const min = minFrac(v ? 'v' : 'h');
+    const outward = f0.side === 'n' || f0.side === 'w' ? inner - to : to - inner;
+    let at = null;
+    if (outward < min / 2) delete D.free[arm];
+    else at = moveEdge(D.free, start, arm, f0.side, to, min);
+    compute();
+    renderFrame();
+    showGuides(sn !== null && at !== null && Math.abs(at - sn) < 1e-9 ? [{ dir: v ? 'v' : 'h', at }] : []);
+    return;
+  }
   if (resize) {
     const { id, start, dir } = resize;
     const { w: W, h: H } = SIZES[D.size];
@@ -1327,6 +1459,7 @@ function applyMove(e) {
     const skip = new Set([id]);
     const guides = [];
     firstMove(resize);
+    D.free = cloneFree(start);
     // Left or right edge first, then top or bottom, so corners do both.
     const hx = dir.includes('e') ? 'e' : dir.includes('w') ? 'w' : null;
     const hy = dir.includes('s') ? 's' : dir.includes('n') ? 'n' : null;
@@ -1366,7 +1499,8 @@ function applyMove(e) {
   if (D.free) {
     // Hand-shaped: drop on another tile to swap places.
     const p = fracAt(e.clientX, e.clientY);
-    const target = tileAt(D.free, p.x, p.y, drag.id);
+    const hit = tileAt(D.free, p.x, p.y, drag.id);
+    const target = hit && ownerOf(hit) !== drag.id ? ownerOf(hit) : null;
     if (target !== drag.target) {
       if (drag.target) tileEls.get(drag.target)?.el.classList.remove('is-drop');
       if (target) tileEls.get(target)?.el.classList.add('is-drop');
@@ -1415,9 +1549,7 @@ function onPointerUp() {
     if (target) {
       tileEls.get(target)?.el.classList.remove('is-drop');
       if (D.free) {
-        const a = D.free[id];
-        D.free[id] = D.free[target];
-        D.free[target] = a;
+        swapPlaces(D.free, id, target);
         D.auto = false;
       }
     }
@@ -1804,7 +1936,7 @@ function wire() {
       const [x, y] = arrows[e.key];
       if (adjust === selected) {
         // Nudge the picture: the arrow moves it the way it points.
-        const r = live.geo.rects[selected];
+        const r = pictureRect(selected);
         const m = mediaById(t.media);
         const b = m && mediaBox(m.w, m.h, r.w, r.h, t);
         if (!b) return;
