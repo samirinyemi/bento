@@ -634,6 +634,17 @@ function renderArmHandles(rec, id, sel) {
   }
 }
 
+// The exported video's length, chosen in Motion or in the Export menu.
+function chooseLength(v) {
+  videoLength = v;
+  try {
+    localStorage.setItem('bento:length', v);
+  } catch {}
+  renderTop();
+  renderMotionPanel();
+  icons();
+}
+
 // --- Light and dark ------------------------------------------------------------------
 
 // The look in use: the one chosen with the button, else the device's own.
@@ -751,6 +762,14 @@ function renderMotionPanel() {
       <div class="field-row"><span>Loop the video</span>${seg('data-motion-loop', [['off', 'Off'], ['on', 'On']], m.loop ? 'on' : 'off', 'Loop the video')}</div>
       <p class="hint">Exported videos play this, then hold the finished grid. Pictures show the finished grid. Each tile can have its own in the Tile panel.</p>`;
   } else html += `<p class="hint">Pick how tiles come in, then export a video. A tile can also have its own in the Tile panel.</p>`;
+  // The video's length, here as well as in the Export menu: the same setting.
+  if (on || hasVideoTile()) {
+    html += `<div class="field-label trim-label">Video length <span>${exportLength()} seconds</span></div>
+      <div class="seg seg-length" role="radiogroup" aria-label="Video length">${[['auto', 'Auto'], ['6', '6s'], ['10', '10s'], ['15', '15s'], ['30', '30s']]
+        .map(([k, l]) => `<button type="button" role="radio" data-video-length="${k}" aria-checked="${videoLength === k}">${l}</button>`)
+        .join('')}</div>
+      <p class="hint">Auto fits the animation and your longest clip. A fixed length loops shorter clips to fill it.</p>`;
+  }
   $('#secMotion').innerHTML = html;
   const pb = $('#playBtn');
   if (pb) {
@@ -2109,10 +2128,7 @@ function wire() {
   });
   $('#lengthSeg').addEventListener('click', (e) => {
     const b = e.target.closest('[data-length]');
-    if (!b) return;
-    videoLength = b.dataset.length;
-    localStorage.setItem('bento:length', videoLength);
-    renderTop();
+    if (b) chooseLength(b.dataset.length);
   });
   $('#qualitySeg').addEventListener('click', (e) => {
     const b = e.target.closest('[data-quality]');
@@ -2154,6 +2170,8 @@ function wire() {
   $('#playBtn').addEventListener('click', playMotion);
   $('#secMotion').addEventListener('click', (e) => {
     if (e.target.closest('[data-play]')) return playMotion();
+    const len = e.target.closest('[data-video-length]');
+    if (len) return chooseLength(len.dataset.videoLength);
     const pre = e.target.closest('[data-motion-preset]');
     const ord = e.target.closest('[data-motion-order]');
     const spd = e.target.closest('[data-motion-speed]');
