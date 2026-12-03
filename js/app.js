@@ -902,7 +902,7 @@ function renderTilePanel() {
   const sec = $('#secTile');
   const t = selected && D.tiles[selected];
   if (!t) {
-    sec.innerHTML = `<div class="section-head"><h2>Tile</h2></div><p class="empty-note">Select a tile to change it. Drag a tile to move it, and pull its pink handles to make it bigger or smaller.</p>
+    sec.innerHTML = `<div class="section-head"><h2>Tile</h2></div><p class="empty-note">Select a tile to change it. Drag a tile to move it, and pull its orange handles to make it bigger or smaller.</p>
       <div class="field-label">Add a tile</div>
       <div class="add-row">
         <button type="button" class="btn btn-soft" data-new="media"><i data-lucide="image"></i>Picture</button>
