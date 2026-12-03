@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <script>
+    // Light or dark, as chosen last time (before anything draws, so it never flashes).
+    try { const t = localStorage.getItem('bento:theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Bento: lay out your work as a designed grid</title>
   <meta name="description" content="Drop your pictures and videos, shape them into a bento grid, and download a sharp post or slide. Nothing leaves your browser." />
@@ -39,6 +43,8 @@
         <div class="seg seg-pill" role="radiogroup" aria-label="Size" id="sizeSeg"></div>
         <span class="size-px" id="sizePx"></span>
       </div>
+      <div class="top-right">
+      <button class="icon-btn theme-btn" id="themeBtn" type="button" aria-label="Switch to light mode" title="Switch to light mode"><i data-lucide="sun"></i></button>
       <div class="export-wrap">
         <button class="btn btn-accent" id="exportBtn" aria-haspopup="menu" aria-expanded="false">
           <i data-lucide="download"></i><span>Export</span><i data-lucide="chevron-down" class="chev"></i>
@@ -70,6 +76,7 @@
             <span><b>Video</b><small id="videoSize"></small></span>
           </button>
         </div>
+      </div>
       </div>
     </header>
 

@@ -20,11 +20,33 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --font: "Onest", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mini-cell: #3A465E;
   color-scheme: dark;
 }
 
+/* Light: chosen with the sun button, or the device's own setting until then. */
+:root[data-theme="light"] {
+  --page: #E9EDF4;
+  --card: #FFFFFF;
+  --raised: #F1F4F9;
+  --raised-2: #E6EBF2;
+  --line: #E1E6EE;
+  --line-2: #CFD7E3;
+  --stage: #F4F6FA;
+  --text: #121826;
+  --muted: #5B667A;
+  --faint: #98A2B3;
+  --accent: #E8456C;
+  --accent-press: #D63A60;
+  --on-accent: #FFFFFF;
+  --accent-soft: rgba(232, 69, 108, 0.12);
+  --danger: #C9303E;
+  --shadow: 0 18px 40px rgba(18, 24, 38, 0.16);
+  --mini-cell: #C3CCDA;
+  color-scheme: light;
+}
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]) {
     --page: #E9EDF4;
     --card: #FFFFFF;
     --raised: #F1F4F9;
@@ -41,6 +63,7 @@
     --accent-soft: rgba(232, 69, 108, 0.12);
     --danger: #C9303E;
     --shadow: 0 18px 40px rgba(18, 24, 38, 0.16);
+    --mini-cell: #C3CCDA;
     color-scheme: light;
   }
 }
@@ -191,19 +214,20 @@ h2 { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 .work-actions { display: flex; flex-direction: column; gap: 6px; }
 
 /* Layouts */
-.layouts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px 8px; }
-.layout-btn { border: 0; background: transparent; padding: 0; display: flex; flex-direction: column; gap: 5px; align-items: stretch; color: var(--muted); font-size: 11px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.layout-btn .mini {
-  position: relative; border-radius: 9px; background: var(--page); outline: 1.5px solid transparent; outline-offset: 0; transition: outline-color 150ms, transform 100ms ease-out;
+.layouts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+/* Each layout is a small rounded card: its cells in one grey, its name and cell count under it. */
+.layout-btn {
+  border: 0; padding: 5px 5px 6px; border-radius: 12px; background: var(--raised); color: var(--muted);
+  display: flex; flex-direction: column; gap: 6px; align-items: stretch; text-align: left;
+  box-shadow: inset 0 0 0 1px transparent; transition: background-color 150ms, box-shadow 150ms, color 150ms, transform 100ms ease-out;
 }
-.layout-btn:hover .mini { outline-color: var(--line-2); }
-.layout-btn[aria-pressed="true"] { color: var(--text); }
-.layout-btn[aria-pressed="true"] .mini { outline-color: var(--accent); }
-.layout-btn:active .mini { transform: scale(0.97); }
-.mini span { position: absolute; border-radius: 2px; background: var(--line-2); }
-.mini span.is-hero { background: color-mix(in srgb, var(--muted) 55%, var(--line-2)); }
-.mini span.is-text { background: var(--muted); }
-.mini span.is-number { background: var(--accent); }
+.layout-btn:hover { background: var(--raised-2); color: var(--text); }
+.layout-btn:active { transform: scale(0.97); }
+.layout-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.layout-btn[aria-pressed="true"] { color: var(--text); box-shadow: inset 0 0 0 1.5px var(--accent); background: var(--accent-soft); }
+.layout-btn .mini { position: relative; width: 100%; border-radius: 7px; overflow: hidden; }
+.mini span { position: absolute; border-radius: 4px; background: var(--mini-cell); }
+.layout-btn .layout-name { display: block; font-size: 10.5px; font-weight: 500; line-height: 1.2; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Stage */
 .stage { position: relative; background: var(--stage); display: grid; place-items: center; overflow: hidden; min-height: 0; }
@@ -386,7 +410,7 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
   .sheet .section { padding-top: 4px; }
   .toast { bottom: calc(80px + env(safe-area-inset-bottom)); }
   .work-grid { grid-template-columns: repeat(4, 1fr); }
-  .layouts { grid-template-columns: repeat(5, 1fr); }
+  .layouts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -494,3 +518,8 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 .menu-head-stack { flex-direction: column; align-items: stretch; gap: 6px; }
 .menu-head-stack .seg { width: 100%; }
 .seg-length button { padding: 0 4px; font-size: 12px; }
+
+/* Light and dark switch in the top bar. */
+.top-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.theme-btn svg { transition: transform 300ms var(--ease-out); }
+.theme-btn:active svg { transform: rotate(-30deg) scale(0.92); }

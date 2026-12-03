@@ -634,6 +634,34 @@ function renderArmHandles(rec, id, sel) {
   }
 }
 
+// --- Light and dark ------------------------------------------------------------------
+
+// The look in use: the one chosen with the button, else the device's own.
+function currentTheme() {
+  const t = document.documentElement.dataset.theme;
+  if (t === 'light' || t === 'dark') return t;
+  return matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try {
+    localStorage.setItem('bento:theme', t);
+  } catch {}
+  renderThemeBtn();
+}
+
+function renderThemeBtn() {
+  const b = $('#themeBtn');
+  if (!b) return;
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  const label = `Switch to ${next} mode`;
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  b.innerHTML = `<i data-lucide="${next === 'light' ? 'sun' : 'moon'}"></i>`;
+  icons();
+}
+
 // --- Video trim ---------------------------------------------------------------------
 
 // A row of frames from a clip, for the trim strip. Made once per clip.
@@ -1039,12 +1067,11 @@ function renderLayouts() {
   $('#layouts').innerHTML = TEMPLATES.map((tpl) => {
     const cells = templateCells(tpl, D.size)
       .map((c) => {
-        const cls = c.role === 'title' ? 'is-text' : c.role === 'number' ? 'is-number' : c.role === 'hero' ? 'is-hero' : '';
-        return `<span class="${cls}" style="left:calc(${c.x * 100}% + 1.5px);top:calc(${c.y * 100}% + 1.5px);width:calc(${c.w * 100}% - 3px);height:calc(${c.h * 100}% - 3px)"></span>`;
+        return `<span style="left:calc(${c.x * 100}% + 1.5px);top:calc(${c.y * 100}% + 1.5px);width:calc(${c.w * 100}% - 3px);height:calc(${c.h * 100}% - 3px)"></span>`;
       })
       .join('');
     const active = D.auto && D.preset === tpl.id;
-    return `<button type="button" class="layout-btn" data-preset="${tpl.id}" aria-pressed="${active}" title="${tpl.name}, ${tpl.cells.length} cells"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${cells}</span>${tpl.name}</button>`;
+    return `<button type="button" class="layout-btn" data-preset="${tpl.id}" aria-pressed="${active}" aria-label="${tpl.name}, ${tpl.cells.length} cells"><span class="mini" style="aspect-ratio:${S.w}/${S.h}">${cells}</span><span class="layout-name">${tpl.name}</span></button>`;
   }).join('');
 }
 
@@ -2119,6 +2146,11 @@ function wire() {
     if (!e.target.closest('.add-wrap')) closeAddMenu();
   });
   $('#shuffleBtn').addEventListener('click', shuffle);
+  $('#themeBtn').addEventListener('click', () => {
+    setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+  });
+  matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => renderThemeBtn());
+  renderThemeBtn();
   $('#playBtn').addEventListener('click', playMotion);
   $('#secMotion').addEventListener('click', (e) => {
     if (e.target.closest('[data-play]')) return playMotion();
