@@ -1,4 +1,4 @@
-/* Bento's own names, each pointing at a Designer Studio token (design-tokens.css,
+/* Bento's own names, each pointing at a design token (design-tokens.css,
    loaded first). Light and dark come from the tokens; the sun and moon button sets
    data-theme on <html>, which the tokens follow. */
 :root {
