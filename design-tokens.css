@@ -59,8 +59,8 @@
   --color-text-tertiary: #6B7280;
   --color-border: #D1D5DC;
   --color-border-subtle: #E1E4E8;
-  --color-primary: linear-gradient(135deg, #E85002 0%, #F16001 50%, #FFA35C 100%);
-  --color-primary-foreground: #0A0A0A;
+  --color-primary: linear-gradient(135deg, #10B981 0%, #F59E0B 50%, #E40014 100%);
+  --color-primary-foreground: #0b0c0e;
   --color-secondary: #121723;
   --color-secondary-foreground: #FFFFFF;
   --color-accent: #E85002;

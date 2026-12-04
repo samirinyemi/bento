@@ -662,7 +662,14 @@ function setTheme(t) {
   renderThemeBtn();
 }
 
+// The phone's browser bar takes the page colour of the look in use.
+function syncThemeColor() {
+  const c = getComputedStyle(document.documentElement).getPropertyValue('--color-surface').trim();
+  if (c) document.querySelectorAll('meta[name="theme-color"]').forEach((m) => (m.content = c));
+}
+
 function renderThemeBtn() {
+  syncThemeColor();
   const b = $('#themeBtn');
   if (!b) return;
   const next = currentTheme() === 'dark' ? 'light' : 'dark';
