@@ -349,7 +349,8 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
   .sizes { justify-self: center; }
   .size-px { display: none; }
   .seg-pill button { padding: 0 var(--space-sm); font-size: var(--text-small); }
-  .brand-name { font-size: var(--text-body); }
+  /* On a phone, only the mark shows; screen readers still hear "Bento". */
+  .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .btn-accent span { display: none; }
   .btn-accent { padding: 0 var(--space-md); }
   .center { grid-template-rows: minmax(0, 1fr) 52px; gap: var(--space-sm); }
@@ -501,3 +502,14 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.15); }
 .btn:hover:not(:disabled):not([aria-disabled="true"]), .layout-btn:hover, .thumb:hover, .hole-add:hover { transform: translateY(-2px); }
 .btn, .layout-btn, .thumb { transition: transform var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
 .btn:active, .layout-btn:active, .thumb:active, .hole-add:active { transform: scale(0.97); transition-duration: var(--duration-instant); }
+
+/* Phones: everything fits in the width, and every button stays 44px tall. */
+@media (max-width: 860px) {
+  .seg-pill button { min-width: 40px; padding: 0 var(--space-xs); }
+  .btn-accent .chev { display: none; }
+  .btn-accent { padding: 0 var(--space-sm); min-width: var(--tap); }
+  .btn-add span { display: none; }
+  .btn-add { padding: 0; width: var(--tap); }
+  .divider, .status { display: none; }
+  .toolbar { grid-template-columns: auto auto; justify-content: space-between; }
+}
